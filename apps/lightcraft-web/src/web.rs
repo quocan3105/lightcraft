@@ -69,14 +69,18 @@ pub(crate) fn request_repaint() {
     });
 }
 
-/// URL options (`?bench&store=idb&workers=2&reset&host=parent`).
+/// URL options (`?bench&store=idb&workers=2&reset&host=parent&scale=0.95&perf&lock-zoom&lock-view`).
 struct Options {
     bench: bool,
     /// "opfs" (default: OPFS, falling back to IndexedDB), "idb" or "memory".
     store: String,
     workers: Option<usize>,
     reset: bool,
-    /// The raw query string, for the host mode ([`crate::host::transport_for`]).
+    /// Optional UI scale override (`?scale=0.75..1.75`) for tablets without leaving desktop layout.
+    scale: Option<f32>,
+    /// Live performance HUD overlay (`?perf`).
+    perf: bool,
+    /// The raw query string, for the host mode ([`crate::host::transport_for`]) and viewport locks.
     query: String,
 }
 
@@ -101,6 +105,8 @@ impl Options {
             store: if bench { "memory".into() } else { get("store").filter(|s| s == "idb" || s == "memory").unwrap_or_else(|| "opfs".into()) },
             workers: get("workers").and_then(|v| v.parse().ok()).map(|n: usize| n.min(crate::workers::MAX_WORKERS)),
             reset: get("reset").is_some(),
+            scale: crate::tablet::parse_scale(get("scale").as_deref()),
+            perf: get("perf").is_some(),
             query: q,
         }
     }
@@ -537,6 +543,8 @@ struct WebApp {
     last_save: f64,
     ui_written: Vec<u8>,
     bridge: Option<crate::host::Bridge>,
+    viewport_lock: crate::viewport_lock::ViewportLock,
+    show_perf: bool,
 }
 
 /// The browser host's drop queues, taken only through the shared gate: a prompt or blocking
@@ -622,13 +630,19 @@ impl WebApp {
                  elsewhere and back up with File → Back Up Library….",
             );
         }
-        // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space
-        session.media.preview_capacity = 3;
+        let is_ios = crate::tablet::is_ios_tablet();
+        let is_android = crate::tablet::is_android_device();
+        // previews are large (≤ 2560 px, f32): keep few in a 32-bit address space (tighter on iPad Safari)
+        session.media.preview_capacity = crate::tablet::recommended_preview_capacity(is_ios);
         // nothing is saved while the stored library couldn't be read
         let frozen = Rc::new(Cell::new(read_failed));
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
+        cc.egui_ctx.all_styles_mut(|s| s.animation_time = 0.14);
+        if let Some(scale) = opts.scale {
+            cc.egui_ctx.set_zoom_factor(scale);
+        }
         let ui_written = files.get("ui.json").unwrap_or_default();
         // an arrangement from an older docking version starts again from the default
         let mut saved = if ui_written.is_empty() {
@@ -652,7 +666,7 @@ impl WebApp {
         app.library_problem = problem;
         let n = opts.workers.unwrap_or_else(|| {
             let cores = window().map_or(1, |w| w.navigator().hardware_concurrency() as usize);
-            cores.saturating_sub(1).clamp(1, 4)
+            crate::tablet::recommended_workers(cores, is_ios, is_android)
         });
         let cache = app.session.media.rendered.clone();
         let workers = (n > 0).then(|| {
@@ -695,6 +709,8 @@ impl WebApp {
             last_save: 0.0,
             ui_written,
             bridge,
+            viewport_lock: crate::viewport_lock::ViewportLock::from_query(&opts.query),
+            show_perf: opts.perf,
         })
     }
 
@@ -888,6 +904,35 @@ impl WebApp {
         })
     }
 
+    fn draw_perf_hud(&self, ctx: &egui::Context) {
+        if !self.show_perf {
+            return;
+        }
+        let p = self.app.perf;
+        let (alive, ready, remote, _inline) = self.workers.as_ref().map_or((0, 0, 0, 0), Workers::stats);
+        let (_n, orig_bytes) = self.originals.usage();
+        let text = format!(
+            "{:.0} fps · {:.1} ms (ui {:.1}) · workers {ready}/{alive} ({remote}) · RAM {:.0} MB",
+            p.fps,
+            p.host_frame_ms.unwrap_or(p.update_ms),
+            p.frame_ms,
+            orig_bytes as f64 / (1024.0 * 1024.0),
+        );
+        egui::Area::new(egui::Id::new("lightcraft_perf_hud"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 36.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(12, 14, 18, 215))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(130, 230, 165)));
+                    });
+            });
+    }
+
     fn run_inbox(&mut self) {
         let inbox = INBOX.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for (id, params, (resolve, reject)) in inbox {
@@ -930,6 +975,14 @@ impl eframe::App for WebApp {
     /// Pass the browser's raw input to the app hook before egui processes it, so prompt barriers
     /// and synthetic or dropped input are applied consistently with the desktop host.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.viewport_lock.blocks_zoom() {
+            let ctrl_or_cmd = raw.modifiers.ctrl || raw.modifiers.command || raw.modifiers.mac_cmd;
+            raw.events.retain(|ev| match ev {
+                egui::Event::Zoom(_) => false,
+                egui::Event::MouseWheel { modifiers, .. } if ctrl_or_cmd || modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
+                _ => true,
+            });
+        }
         self.app.raw_input_hook(ctx, raw);
     }
 
@@ -941,7 +994,11 @@ impl eframe::App for WebApp {
         // blocking library window (over an already open library) keeps a stored drop queued.
         let ctx = ui.ctx().clone();
         self.import_dropped(&ctx);
+        self.viewport_lock.enforce(&mut self.app.ui);
         self.app.ui(ui);
+        self.viewport_lock.enforce(&mut self.app.ui);
+        self.viewport_lock.draw_bar(&ctx, self.app.ui.view, self.app.ui.zoom, self.app.ui.pan);
+        self.draw_perf_hud(&ctx);
         // eframe's web runner ignores `ViewportCommand::Title`: name the open photo in the page title
         let title = self.app.page_title(self.files.is_dirty() || self.flushing.get());
         if title != self.title
@@ -1053,6 +1110,7 @@ pub fn start(chinese_font: Vec<u8>) {
             return;
         };
         let boot = boot(opts, bridge.clone()).await;
+        let canvas_for_guards = canvas.clone();
         let runner = eframe::WebRunner::new();
         let r = runner.start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebApp::new(cc, boot, chinese_font)?)))).await;
         match r {
@@ -1062,6 +1120,7 @@ pub fn start(chinese_font: Vec<u8>) {
                 }
                 // the runner just started: egui's hidden text field exists from now on
                 fix_text_field_box_sizing();
+                crate::tablet::install_tablet_guards(&canvas_for_guards);
             }
             Err(e) => {
                 log::error!("LightCraft failed to start: {e:?}");

@@ -1,0 +1,150 @@
+# Build LightCraft web tối ưu cho máy tính bảng (Samsung Galaxy Tab S8 + S Pen & iPad Pro 2020 + Apple Pencil 2).
+# Tách test-web (native) và build-web (wasm32 + SIMD128 + wasm-opt -O2) chạy song song; cấp 16 GiB swap
+# để bước link WASM + wasm-opt không bị OOM-kill trên runner ubuntu-latest.
+name: iPad Web Build
+
+on:
+  push:
+    branches: [ipad-2020]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipad-web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_STRIP: symbols
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo test artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lightcraft-ipad-test
+          save-if: true
+          cache-on-failure: true
+
+      - name: Run lightcraft-web unit tests
+        run: cargo test -p lightcraft-web --locked
+
+  build-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    outputs:
+      version_name: ${{ steps.pkg.outputs.version_name }}
+    steps:
+      - name: Free runner disk space and add 16 GiB swap for WASM link + wasm-opt
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
+          size=$(( $(df --output=avail -B1G / | tail -n 1 | tr -dc '0-9') - 20 ))
+          if [ "$size" -gt 16 ]; then size=16; fi
+          if [ "$size" -ge 2 ]; then
+            sudo fallocate -l "${size}G" /craft-web-swap
+            sudo chmod 600 /craft-web-swap
+            sudo mkswap /craft-web-swap >/dev/null
+            sudo swapon /craft-web-swap
+            swapon --show
+            free -h
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout craft-fonts (UI & web fonts)
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
+          wasm-opt --version
+
+      - name: Cache Cargo wasm artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lightcraft-ipad-wasm
+          save-if: true
+          cache-on-failure: true
+
+      - id: pkg
+        name: Build and package web release
+        env:
+          CRAFT_FONTS_DIR: ${{ hashFiles('craft-fonts/fonts/manifest.txt') != '' && format('{0}/craft-fonts', github.workspace) || '' }}
+          LIGHTCRAFT_BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          bash packaging/web/package.sh
+          zip_file=$(ls dist/release/lightcraft-web-*.zip | head -n1)
+          cp "$zip_file" dist/release/lightcraft-web-ipad.zip
+          echo "version_name=$(basename "$zip_file" .zip)" >> "$GITHUB_OUTPUT"
+          ls -lh dist/release/lightcraft-web-ipad.zip
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightcraft-web-ipad
+          path: dist/release/lightcraft-web-ipad.zip
+          retention-days: 14
+
+  publish:
+    needs: [test-web, build-web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION_NAME: ${{ needs.build-web.outputs.version_name }}
+    steps:
+      - name: Download built web zip
+        uses: actions/download-artifact@v4
+        with:
+          name: lightcraft-web-ipad
+          path: dist
+
+      - name: Publish ipad-latest GitHub Release
+        run: |
+          set -euo pipefail
+          notes="Bản LightCraft web tối ưu cho tablet (Galaxy Tab S8 + S Pen & iPad Pro 2020 + Apple Pencil 2): WASM SIMD128 + bulk-memory, wasm-opt -O2, UI/engine opt-level 2, tải không chặn 16MB font CJK, Viewport Lock (?lock-zoom/?lock-view), ?scale=, ?perf HUD, palm rejection & phím tắt bàn phím.\nNguồn: ${VERSION_NAME} @ ${GITHUB_SHA::12}"
+          if gh release view ipad-latest -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload ipad-latest dist/lightcraft-web-ipad.zip -R "${{ github.repository }}" --clobber
+            gh release edit ipad-latest -R "${{ github.repository }}" --title "LightCraft Tablet Web (${VERSION_NAME})" --notes "$(printf '%b' "$notes")"
+          else
+            gh release create ipad-latest dist/lightcraft-web-ipad.zip \
+              -R "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "LightCraft Tablet Web (${VERSION_NAME})" \
+              --notes "$(printf '%b' "$notes")" \
+              --prerelease
+          fi

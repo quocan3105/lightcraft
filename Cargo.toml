@@ -294,6 +294,19 @@ zune-core = { opt-level = 3 }
 jpeg-encoder = { opt-level = 3 }
 png = { opt-level = 3 }
 miniz_oxide = { opt-level = 3 }
+# Tablet 120 Hz UI/engine hot paths: opt-level 2 eliminates sluggish slider drags, filmstrip scrolls,
+# and masking brush input compared to size-optimized "s".
+egui = { opt-level = 2 }
+epaint = { opt-level = 2 }
+eframe = { opt-level = 2 }
+egui_glow = { opt-level = 2 }
+lightcraft-ui-egui = { opt-level = 2 }
+lightcraft-engine = { opt-level = 2 }
+lightcraft-film = { opt-level = 2 }
+lightcraft-denoise-core = { opt-level = 2 }
+lightcraft-inpaint = { opt-level = 2 }
+lightcraft-merge = { opt-level = 2 }
+lightcraft-catalog = { opt-level = 2 }
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 [patch.crates-io]

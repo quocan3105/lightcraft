@@ -5,3 +5,10 @@ xtask = "run --package xtask --"
 # Debug test threads overflow the default 2 MiB stack in deeply nested framework layouts (they crash with
 # SIGSEGV, not a message); the app's main thread has 8 MiB. Release builds are unaffected.
 RUST_MIN_STACK = "16777216"
+
+[target.wasm32-unknown-unknown]
+# Enable 128-bit WASM SIMD and modern memory instructions (supported by iPadOS Safari and Android Chrome)
+# for 2x-4x faster RAW demosaicing, color transforms, develop pipeline, and Web Worker rendering.
+rustflags = [
+  "-C", "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+]

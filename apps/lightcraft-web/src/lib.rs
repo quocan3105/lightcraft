@@ -31,6 +31,8 @@ mod drop_gate;
 pub mod files;
 pub mod host;
 pub mod store;
+pub mod tablet;
+pub mod viewport_lock;
 pub mod wire;
 
 #[cfg(target_arch = "wasm32")]
