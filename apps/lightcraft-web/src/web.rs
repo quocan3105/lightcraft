@@ -976,10 +976,9 @@ impl eframe::App for WebApp {
     /// and synthetic or dropped input are applied consistently with the desktop host.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if self.viewport_lock.blocks_zoom() {
-            let ctrl_or_cmd = raw.modifiers.ctrl || raw.modifiers.command || raw.modifiers.mac_cmd;
             raw.events.retain(|ev| match ev {
                 egui::Event::Zoom(_) => false,
-                egui::Event::MouseWheel { modifiers, .. } if ctrl_or_cmd || modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
+                egui::Event::MouseWheel { modifiers, .. } if modifiers.ctrl || modifiers.command || modifiers.mac_cmd => false,
                 _ => true,
             });
         }
