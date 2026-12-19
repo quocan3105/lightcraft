@@ -37,7 +37,7 @@ const SAVE_RETRY_MS: f64 = 2000.0;
 const NOTICE_SECS: f64 = 8.0;
 
 /// How often view state, UI prefs and the thumbnail index are saved (ms).
-const SAVE_EVERY_MS: f64 = 1000.0;
+const SAVE_EVERY_MS: f64 = 2500.0;
 
 /// The page's window (`None` only outside a browser page, e.g. in a worker).
 fn window() -> Option<web_sys::Window> {
@@ -69,9 +69,13 @@ pub(crate) fn request_repaint() {
     });
 }
 
-/// URL options (`?bench&store=idb&workers=2&reset&host=parent&scale=0.95&perf&lock-zoom&lock-view`).
+/// URL options (`?bench&demo&hd&store=idb&workers=2&reset&host=parent&scale=0.95&perf&lock-zoom&lock-view`).
 struct Options {
     bench: bool,
+    /// Include procedural demo photos on startup (`?demo` or `?bench`). Off by default for instant, lag-free startup.
+    demo: bool,
+    /// Disable the 1600 px tablet preview cap (`?hd`).
+    hd: bool,
     /// "opfs" (default: OPFS, falling back to IndexedDB), "idb" or "memory".
     store: String,
     workers: Option<usize>,
@@ -100,6 +104,8 @@ impl Options {
         let bench = get("bench").is_some();
         Options {
             bench,
+            demo: bench || get("demo").is_some(),
+            hd: get("hd").is_some(),
             // the benchmark edits the first photo it finds: a link with `?bench` must never reach
             // the library in browser storage, so it always runs on the demo photos in an unsaved library
             store: if bench { "memory".into() } else { get("store").filter(|s| s == "idb" || s == "memory").unwrap_or_else(|| "opfs".into()) },
@@ -544,6 +550,7 @@ struct WebApp {
     ui_written: Vec<u8>,
     bridge: Option<crate::host::Bridge>,
     viewport_lock: crate::viewport_lock::ViewportLock,
+    touch_filter: crate::tablet::RightPanelTouchFilter,
     show_perf: bool,
 }
 
@@ -595,17 +602,25 @@ impl WebApp {
         let read_failed = load_error.is_some();
         let opened = match load_error {
             Some(e) => Err(format!("{e}. Nothing was changed in storage")),
-            None => session.open_library_in(stores, true).cloned().map_err(|e| e.to_string()),
+            None => session.open_library_in(stores, opts.demo).cloned().map_err(|e| e.to_string()),
         };
         match opened {
-            Ok(r) => log::info!(
-                "lightcraft: library {} in {:.0} ms ({} photos; snapshot seq {}, {} ops replayed)",
-                if r.created { "created" } else { "loaded" },
-                perf_now() - t,
-                session.catalog.len(),
-                r.snapshot_seq,
-                r.replayed
-            ),
+            Ok(r) => {
+                if !opts.demo {
+                    let purged = lightcraft_engine::demo::purge(&mut session);
+                    if purged > 0 {
+                        log::info!("lightcraft: removed {purged} procedural demo photos for faster tablet startup");
+                    }
+                }
+                log::info!(
+                    "lightcraft: library {} in {:.0} ms ({} photos; snapshot seq {}, {} ops replayed)",
+                    if r.created { "created" } else { "loaded" },
+                    perf_now() - t,
+                    session.catalog.len(),
+                    r.snapshot_seq,
+                    r.replayed
+                );
+            }
             Err(e) => {
                 // never a silent demo session (issue #100): an empty one, and the window says why
                 log::error!("opening the library failed: {e}");
@@ -663,6 +678,9 @@ impl WebApp {
             app.ui = ui;
         }
         app.ui = app.ui.sanitized();
+        if app.ui.settings.preview_limit == 0 {
+            app.ui.settings.preview_limit = crate::tablet::recommended_preview_limit(is_ios, is_android, opts.hd);
+        }
         app.library_problem = problem;
         let n = opts.workers.unwrap_or_else(|| {
             let cores = window().map_or(1, |w| w.navigator().hardware_concurrency() as usize);
@@ -710,6 +728,7 @@ impl WebApp {
             ui_written,
             bridge,
             viewport_lock: crate::viewport_lock::ViewportLock::from_query(&opts.query),
+            touch_filter: crate::tablet::RightPanelTouchFilter::default(),
             show_perf: opts.perf,
         })
     }
@@ -828,7 +847,7 @@ impl WebApp {
 
     /// Save view state, UI prefs and the thumbnail index now and then; flush dirty files.
     fn save(&mut self) {
-        if self.frozen.get() {
+        if self.frozen.get() || self.app.session.interaction.is_some() || self.app.ui.dragging_control.is_some() {
             return;
         }
         let now = lightcraft_ui_egui::monotonic_ms();
@@ -918,7 +937,7 @@ impl WebApp {
             p.frame_ms,
             orig_bytes as f64 / (1024.0 * 1024.0),
         );
-        egui::Area::new(egui::Id::new("lightcraft_perf_hud"))
+        egui::Area::new(egui::Id::unique("lightcraft_perf_hud"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 36.0))
             .order(egui::Order::Foreground)
             .interactable(false)
@@ -982,6 +1001,11 @@ impl eframe::App for WebApp {
                 _ => true,
             });
         }
+        let right_left = (self.app.ui.right != lightcraft_ui_egui::state::RightPanel::None)
+            .then(|| raw.screen_rect.map(|r| r.right() - self.app.ui.right_width.max(260.0) - 44.0))
+            .flatten();
+        let slider_active = self.app.session.interaction.is_some() || self.app.ui.dragging_control.is_some();
+        crate::tablet::filter_right_panel_touches(&mut self.touch_filter, raw, right_left, slider_active);
         self.app.raw_input_hook(ctx, raw);
     }
 

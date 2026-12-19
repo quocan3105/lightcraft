@@ -223,8 +223,9 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
     // A row in use runs as a plain view: the framework keys a memoized view by none of its field's own menu, typed
     // draft or gesture state, so a replay could keep showing the row as it was before a right click.
-    let engaged =
-        ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|engaged| engaged.held || ui.rect_contains_pointer(engaged.rect));
+    // Touch and stylus presses (finger, Apple Pencil, S Pen) have no prior hover or can drift vertically off the
+    // thin 22px track mid-drag, so check press_origin/interact_pos/latest_pos with a forgiving vertical halo too.
+    let engaged = ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|e| row_engaged(ui, e));
     let (_, record) = craft::ui::runtime::inspect::record(ui, row.record.unwrap_or_else(|| id.with("record")), |ui| {
         if engaged {
             let mut props = props;
@@ -529,8 +530,38 @@ fn publish(
     } else if keyed && number_focus.is_none() && ui.input(|input| input.pointer.any_released()) {
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
-    ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
+    ctx.data_mut(|data| {
+        // Keep the row live throughout a touch/stylus drag even if the pointer moves above or below the slider track.
+        let dragging_here = events.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. }))
+            || ui.input(|input| {
+                input.pointer.any_down()
+                    && input.pointer.press_origin().is_some_and(|pos| engaged.rect.expand(14.0).contains(pos))
+            });
+        engaged.held |= dragging_here;
+        data.insert_temp(id.with("engaged"), engaged);
+    });
     (track, value)
+}
+
+/// True when a slider row must bypass `MemoView` and run live: hovered, focused, popup open, or
+/// touched/pressed/dragged by finger, Apple Pencil, or S Pen (even after drifting off the thin track).
+fn row_engaged(ui: &Ui, engaged: Engaged) -> bool {
+    if engaged.held {
+        return true;
+    }
+    if !engaged.rect.is_finite() {
+        return false;
+    }
+    let halo = engaged.rect.expand(14.0);
+    if ui.rect_contains_pointer(engaged.rect.expand(8.0)) {
+        return true;
+    }
+    ui.input(|input| {
+        let p = &input.pointer;
+        let active = p.any_down() || p.any_pressed() || p.any_released();
+        let hit = |pos: Option<egui::Pos2>| pos.is_some_and(|pt| halo.contains(pt));
+        (active && (hit(p.press_origin()) || hit(p.interact_pos()) || hit(p.latest_pos()))) || hit(p.interact_pos())
+    })
 }
 
 /// Whether the key named `code` went down in this pass, for the reader `key`, which keeps its own memory of the key

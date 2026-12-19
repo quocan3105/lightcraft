@@ -7,6 +7,42 @@ use lightcraft_develop::DevelopSettings;
 
 use crate::Session;
 
+const DEMO_ALBUM_NAMES: [&str; 7] = ["Travel 2026", "Mountains", "Coastlines", "Deserts", "Night Sky", "Garden", "Portfolio"];
+
+/// Remove all procedural demo photos (`Source::Demo`) from an existing library without touching
+/// any user-imported photos (`Source::File`). Also cleans up empty demo-only albums if no real
+/// photos remain in them. Returns how many demo photos were removed.
+pub fn purge(s: &mut Session) -> usize {
+    let demo_ids: Vec<_> = s.catalog.photos().filter(|p| matches!(p.source, Source::Demo { .. })).map(|p| p.id).collect();
+    if demo_ids.is_empty() {
+        return 0;
+    }
+    let count = demo_ids.len();
+    let mut ops: Vec<Op> = demo_ids.iter().copied().map(|id| Op::RemovePhoto { id }).collect();
+    let demo_set: std::collections::HashSet<_> = demo_ids.iter().copied().collect();
+    let mut child_albums = Vec::new();
+    let mut folder_albums = Vec::new();
+    for album in s.catalog.albums() {
+        let is_demo_album = DEMO_ALBUM_NAMES.contains(&album.name.as_str());
+        let has_real_photos = album.photos.iter().any(|id| !demo_set.contains(id));
+        if is_demo_album && !has_real_photos {
+            if album.folder {
+                folder_albums.push(Op::RemoveAlbum { id: album.id });
+            } else {
+                child_albums.push(Op::RemoveAlbum { id: album.id });
+            }
+        }
+    }
+    ops.extend(child_albums);
+    ops.extend(folder_albums);
+    let _ = s.apply_system(Op::Batch { ops });
+    if s.selection.active.is_some_and(|id| demo_set.contains(&id)) {
+        s.selection = Default::default();
+    }
+    s.refresh_view();
+    count
+}
+
 pub fn load(s: &mut Session) {
     let scenes = lightcraft_scenes::demo_library();
     let mut ids = Vec::new();

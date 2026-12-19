@@ -85,7 +85,7 @@ impl ViewportLock {
         let idle_fill = egui::Color32::from_rgba_unmultiplied(32, 35, 42, 225);
         let text_col = egui::Color32::from_rgb(235, 240, 248);
 
-        egui::Area::new(egui::Id::new("lightcraft_viewport_lock_bar"))
+        egui::Area::new(egui::Id::unique("lightcraft_viewport_lock_bar"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {

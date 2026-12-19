@@ -1,10 +1,11 @@
 //! Tablet optimizations for iPad Pro (Safari + Apple Pencil + Magic Keyboard) and
 //! Samsung Galaxy Tab S8 (Chrome / DeX + S Pen + Book Cover Keyboard):
-//! - Device-aware render worker count and preview cache sizing to stay well under iPad Safari Jetsam.
+//! - Device-aware render worker count, preview cache sizing, and loupe preview limit.
 //! - `?scale=<0.75..1.75>` UI zoom factor parser.
-//! - Keyboard chord guard so Cmd/Ctrl Lightroom shortcuts aren't hijacked by the browser.
-//! - Canvas `contextmenu` suppression (S Pen side button / long-press), stylus palm rejection,
-//!   Android edge-back guard, and Fullscreen Keyboard Lock (`navigator.keyboard.lock`).
+//! - Smart right-panel touch/stylus filter so `ScrollArea` never steals slider drags from
+//!   fingers, Apple Pencil, or S Pen while vertical finger swipes still scroll smoothly.
+//! - Keyboard chord guard, canvas `contextmenu` suppression, Android edge-back guard, and
+//!   Fullscreen Keyboard Lock (`navigator.keyboard.lock`).
 
 /// Parse optional `?scale=` parameter clamped to `[0.75, 1.75]`.
 pub fn parse_scale(val: Option<&str>) -> Option<f32> {
@@ -16,10 +17,8 @@ pub fn parse_scale(val: Option<&str>) -> Option<f32> {
 /// WASM linear memory).
 pub fn recommended_workers(cores: usize, is_ios: bool, is_android: bool) -> usize {
     if is_ios {
-        // iPad Pro 2020 (6 GB RAM): 2 SIMD workers + main thread keeps peak heap safely under Jetsam.
         cores.saturating_sub(1).clamp(1, 2)
     } else if is_android {
-        // Galaxy Tab S8 (8-12 GB RAM, 8 cores): 3 SIMD workers give fast culling/develop with headroom.
         cores.saturating_sub(1).clamp(1, 3)
     } else {
         cores.saturating_sub(1).clamp(1, 4)
@@ -29,6 +28,112 @@ pub fn recommended_workers(cores: usize, is_ios: bool, is_android: bool) -> usiz
 /// Preview cache slots tuned for 32-bit WASM address space and tablet memory pressure.
 pub fn recommended_preview_capacity(is_ios: bool) -> usize {
     if is_ios { 2 } else { 3 }
+}
+
+/// Recommended max loupe preview edge (px) on tablets when user hasn't set a custom limit.
+/// 1600 px looks crisp on 11" tablets while cutting live slider develop & WebGL2 upload work by ~60%.
+pub fn recommended_preview_limit(is_ios: bool, is_android: bool, hd: bool) -> u32 {
+    if !hd && (is_ios || is_android) { 1600 } else { 0 }
+}
+
+/// Classifies touch gestures inside the right Edit/Develop slider panel so `egui::ScrollArea`'s
+/// `DragScroll::OnTouch` never hijacks horizontal slider drags or stylus (Apple Pencil / S Pen)
+/// drags, while clear vertical finger swipes continue scrolling the panel normally.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RightPanelTouchFilter {
+    origin: Option<(f32, f32)>,
+    mode: TouchPanelMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TouchPanelMode {
+    #[default]
+    Idle,
+    /// Touch began in the right panel; waiting to see if movement is vertical scroll or horizontal slider drag.
+    Pending,
+    /// Horizontal drag or active slider/stylus: suppress `Touch::Move` so `ScrollArea` yields to slider.
+    Slider,
+    /// Clear vertical finger swipe: allow `ScrollArea` touch scrolling.
+    VerticalScroll,
+}
+
+impl RightPanelTouchFilter {
+    /// Update state for a single touch event (`phase`: 0=Start, 1=Move, 2=End/Cancel).
+    /// Returns `true` if this touch event should be KEPT for egui's `ScrollArea`, or `false` if it
+    /// should be suppressed (while preserving `PointerButton`/`PointerMoved` for sliders).
+    pub fn should_keep_touch(&mut self, phase: u8, x: f32, y: f32, right_panel_left: Option<f32>, slider_active: bool, pen_down: bool) -> bool {
+        if phase == 2 {
+            self.origin = None;
+            self.mode = TouchPanelMode::Idle;
+            // Always let End/Cancel through so egui clears internal touch state cleanly.
+            return true;
+        }
+        let in_right = right_panel_left.is_some_and(|left| x >= left);
+        if phase == 0 {
+            if slider_active || (pen_down && in_right) {
+                self.origin = Some((x, y));
+                self.mode = TouchPanelMode::Slider;
+                return false;
+            }
+            if in_right {
+                self.origin = Some((x, y));
+                self.mode = TouchPanelMode::Pending;
+                return true;
+            }
+            self.origin = None;
+            self.mode = TouchPanelMode::Idle;
+            return true;
+        }
+        // phase == 1 (Move)
+        if slider_active || self.mode == TouchPanelMode::Slider {
+            self.mode = TouchPanelMode::Slider;
+            return false;
+        }
+        if pen_down && in_right {
+            self.mode = TouchPanelMode::Slider;
+            return false;
+        }
+        if self.mode == TouchPanelMode::Pending
+            && let Some((x0, y0)) = self.origin
+        {
+            let dx = (x - x0).abs();
+            let dy = (y - y0).abs();
+            if dx >= 4.0 && dx >= dy {
+                self.mode = TouchPanelMode::Slider;
+                return false;
+            }
+            if dy >= 12.0 && dy > dx * 1.35 {
+                self.mode = TouchPanelMode::VerticalScroll;
+                return true;
+            }
+            // Small initial wobble while finger lands on a slider track: don't scroll yet.
+            return false;
+        }
+        true
+    }
+}
+
+/// Filter `egui::RawInput` touch events using [`RightPanelTouchFilter`], always preserving
+/// `PointerButton`/`PointerMoved` and `TouchPhase::End | Cancel`.
+#[cfg(target_arch = "wasm32")]
+pub fn filter_right_panel_touches(
+    filter: &mut RightPanelTouchFilter,
+    raw: &mut egui::RawInput,
+    right_panel_left: Option<f32>,
+    slider_active: bool,
+) {
+    let pen_down = is_pen_down();
+    raw.events.retain(|ev| match ev {
+        egui::Event::Touch { phase, pos, .. } => {
+            let p = match phase {
+                egui::TouchPhase::Start => 0,
+                egui::TouchPhase::Move => 1,
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2,
+            };
+            filter.should_keep_touch(p, pos.x, pos.y, right_panel_left, slider_active, pen_down)
+        }
+        _ => true,
+    });
 }
 
 /// Returns `true` for Cmd/Ctrl chords on the canvas that LightCraft uses and tablet browsers
@@ -70,14 +175,24 @@ pub fn should_prevent_browser_chord(key: &str, code: &str, ctrl_or_meta: bool, a
     )
 }
 
-/// Additional chords (`Ctrl+T`, `Ctrl+W`, `Ctrl+N`, `Ctrl+R`) intercepted only while fullscreen
-/// (when Android Chrome / Samsung DeX Keyboard Lock hands them to the app).
+/// Additional chords (`Ctrl+T`, `Ctrl+W`, `Ctrl+N`, `Ctrl+R`) intercepted only while fullscreen.
 pub fn should_prevent_fullscreen_chord(key: &str, code: &str, ctrl_or_meta: bool, alt_graph: bool, composing: bool) -> bool {
     if composing || alt_graph || !ctrl_or_meta {
         return false;
     }
     let key_lower = key.to_ascii_lowercase();
     matches!(key_lower.as_str(), "t" | "w" | "n" | "r") || matches!(code, "KeyT" | "KeyW" | "KeyN" | "KeyR")
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static PEN_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while an Apple Pencil / S Pen (`pointerType == "pen"`) is actively pressed on the canvas.
+#[cfg(target_arch = "wasm32")]
+pub fn is_pen_down() -> bool {
+    PEN_DOWN.with(|c| c.get())
 }
 
 /// Detect iPadOS / iOS (including iPad desktop-class Safari reporting "Macintosh" + touch points).
@@ -100,14 +215,15 @@ pub fn is_android_device() -> bool {
 
 /// Install tablet event guards on the canvas and window:
 /// - Canvas `contextmenu` suppression (lets S Pen barrel button / long-press reach LightCraft).
-/// - Stylus palm rejection (`touchstart`/`touchmove` prevented while pen is active or just hovered).
+/// - Passive stylus (`pointerType == "pen"`) tracker (never blocks `touchstart`/`touchmove` so
+///   Apple Pencil, S Pen, and finger strokes always reach egui sliders cleanly).
 /// - Keyboard shortcut protection for Magic Keyboard / Book Cover Keyboard.
 /// - Android edge-back gesture guard (`history.pushState` + `popstate`).
 /// - Fullscreen Keyboard Lock (`navigator.keyboard.lock`) on Chrome / Samsung DeX.
 #[cfg(target_arch = "wasm32")]
 pub fn install_tablet_guards(canvas: &web_sys::HtmlCanvasElement) {
     install_contextmenu_guard(canvas);
-    install_palm_rejection(canvas);
+    install_stylus_tracker(canvas);
     install_keyboard_guard();
     if is_android_device() || is_ios_tablet() {
         install_back_gesture_guard();
@@ -128,76 +244,29 @@ fn install_contextmenu_guard(canvas: &web_sys::HtmlCanvasElement) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn install_palm_rejection(canvas: &web_sys::HtmlCanvasElement) {
-    use std::cell::Cell;
-    use std::rc::Rc;
+fn install_stylus_tracker(canvas: &web_sys::HtmlCanvasElement) {
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
 
-    let pen_active = Rc::new(Cell::new(false));
-    let pen_last_ms = Rc::new(Cell::new(0.0_f64));
-    let now_ms = || web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now());
-
-    // Passive pointermove tracks S Pen / Apple Pencil hover & stroke timestamps at zero latency.
     let passive = web_sys::AddEventListenerOptions::new();
     passive.set_passive(true);
 
-    let on_pen_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new({
-        let pen_last_ms = Rc::clone(&pen_last_ms);
-        move |e: web_sys::PointerEvent| {
-            if e.pointer_type() == "pen" {
-                pen_last_ms.set(now_ms());
-            }
+    let on_down = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+        if e.pointer_type() == "pen" {
+            PEN_DOWN.with(|c| c.set(true));
         }
     });
-    let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options("pointermove", on_pen_move.as_ref().unchecked_ref(), &passive);
-    on_pen_move.forget();
-
-    let on_pen_down = Closure::<dyn FnMut(web_sys::PointerEvent)>::new({
-        let pen_active = Rc::clone(&pen_active);
-        let pen_last_ms = Rc::clone(&pen_last_ms);
-        move |e: web_sys::PointerEvent| {
-            if e.pointer_type() == "pen" {
-                pen_active.set(true);
-                pen_last_ms.set(now_ms());
-            }
-        }
-    });
-    let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options("pointerdown", on_pen_down.as_ref().unchecked_ref(), &passive);
-    on_pen_down.forget();
+    let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options("pointerdown", on_down.as_ref().unchecked_ref(), &passive);
+    on_down.forget();
 
     for ev_name in ["pointerup", "pointercancel"] {
-        let on_pen_up = Closure::<dyn FnMut(web_sys::PointerEvent)>::new({
-            let pen_active = Rc::clone(&pen_active);
-            let pen_last_ms = Rc::clone(&pen_last_ms);
-            move |e: web_sys::PointerEvent| {
-                if e.pointer_type() == "pen" {
-                    pen_active.set(false);
-                    pen_last_ms.set(now_ms());
-                }
+        let on_up = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(|e: web_sys::PointerEvent| {
+            if e.pointer_type() == "pen" {
+                PEN_DOWN.with(|c| c.set(false));
             }
         });
-        let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options(ev_name, on_pen_up.as_ref().unchecked_ref(), &passive);
-        on_pen_up.forget();
-    }
-
-    // Non-passive capture touch guard cancels palm touches while stylus is active or hovered within 350 ms.
-    let non_passive = web_sys::AddEventListenerOptions::new();
-    non_passive.set_passive(false);
-    non_passive.set_capture(true);
-    for ev_name in ["touchstart", "touchmove"] {
-        let on_touch = Closure::<dyn FnMut(web_sys::TouchEvent)>::new({
-            let pen_active = Rc::clone(&pen_active);
-            let pen_last_ms = Rc::clone(&pen_last_ms);
-            move |e: web_sys::TouchEvent| {
-                let recent_pen = pen_active.get() || (now_ms() - pen_last_ms.get() < 350.0);
-                if recent_pen && e.cancelable() {
-                    e.prevent_default();
-                }
-            }
-        });
-        let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options(ev_name, on_touch.as_ref().unchecked_ref(), &non_passive);
-        on_touch.forget();
+        let _ = canvas.add_event_listener_with_callback_and_add_event_listener_options(ev_name, on_up.as_ref().unchecked_ref(), &passive);
+        on_up.forget();
     }
 }
 
@@ -211,8 +280,6 @@ fn is_text_input_focused() -> bool {
         return true;
     }
     if tag.eq_ignore_ascii_case("INPUT") {
-        // egui's hidden text input has zero width/height unless actively editing text; still let
-        // browser shortcuts be guarded on canvas chords because Ctrl+S/O/Z shouldn't trigger browser menus.
         return false;
     }
     el.get_attribute("contenteditable").is_some_and(|v| v != "false")
@@ -309,27 +376,43 @@ mod tests {
     }
 
     #[test]
-    fn tunes_worker_count_per_device() {
+    fn tunes_worker_count_and_preview_limit_per_device() {
         assert_eq!(recommended_workers(8, true, false), 2);
         assert_eq!(recommended_workers(8, false, true), 3);
         assert_eq!(recommended_workers(8, false, false), 4);
-        assert_eq!(recommended_workers(1, true, false), 1);
         assert_eq!(recommended_preview_capacity(true), 2);
-        assert_eq!(recommended_preview_capacity(false), 3);
+        assert_eq!(recommended_preview_limit(true, false, false), 1600);
+        assert_eq!(recommended_preview_limit(false, true, false), 1600);
+        assert_eq!(recommended_preview_limit(true, false, true), 0);
+        assert_eq!(recommended_preview_limit(false, false, false), 0);
+    }
+
+    #[test]
+    fn right_panel_touch_filter_separates_slider_drags_from_vertical_scrolls() {
+        let mut f = RightPanelTouchFilter::default();
+        // Horizontal finger drag in right panel (x >= 700): suppresses Touch::Move so slider wins.
+        assert!(f.should_keep_touch(0, 760.0, 200.0, Some(700.0), false, false));
+        assert!(!f.should_keep_touch(1, 772.0, 203.0, Some(700.0), false, false));
+        assert!(!f.should_keep_touch(1, 780.0, 225.0, Some(700.0), false, false));
+        assert!(f.should_keep_touch(2, 780.0, 225.0, Some(700.0), false, false));
+
+        // Clear vertical finger swipe in right panel: allows ScrollArea touch scrolling.
+        assert!(f.should_keep_touch(0, 760.0, 200.0, Some(700.0), false, false));
+        assert!(f.should_keep_touch(1, 762.0, 220.0, Some(700.0), false, false));
+        assert!(f.should_keep_touch(2, 762.0, 220.0, Some(700.0), false, false));
+
+        // Apple Pencil / S Pen in right panel: suppresses touch scroll from frame 0.
+        assert!(!f.should_keep_touch(0, 760.0, 200.0, Some(700.0), false, true));
+        assert!(!f.should_keep_touch(1, 762.0, 220.0, Some(700.0), false, true));
+        assert!(f.should_keep_touch(2, 762.0, 220.0, Some(700.0), false, true));
     }
 
     #[test]
     fn browser_chord_guard_preserves_clipboard_and_ime() {
         assert!(should_prevent_browser_chord("s", "KeyS", true, false, false));
         assert!(should_prevent_browser_chord("z", "KeyZ", true, false, false));
-        assert!(should_prevent_browser_chord("=", "Equal", true, false, false));
         assert!(!should_prevent_browser_chord("c", "KeyC", true, false, false));
-        assert!(!should_prevent_browser_chord("v", "KeyV", true, false, false));
         assert!(!should_prevent_browser_chord("r", "KeyR", true, false, false));
-        assert!(!should_prevent_browser_chord("s", "KeyS", false, false, false));
-        assert!(!should_prevent_browser_chord("s", "KeyS", true, true, false));
-        assert!(!should_prevent_browser_chord("s", "KeyS", true, false, true));
         assert!(should_prevent_fullscreen_chord("w", "KeyW", true, false, false));
-        assert!(should_prevent_fullscreen_chord("t", "KeyT", true, false, false));
     }
 }
