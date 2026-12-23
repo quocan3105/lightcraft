@@ -1,0 +1,61 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'io.quocan3105.craft.lightcraft'
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = 'io.quocan3105.craft.lightcraft'
+        minSdk = 31
+        targetSdk = 35
+        versionCode = 1
+        versionName = '0.23.0-tabs8'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
+            if (ksPath != null && new File(ksPath).exists()) {
+                storeFile file(ksPath)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: 'craftstudio123'
+                keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: 'craftstudio'
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: 'craftstudio123'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            if (signingConfigs.release.storeFile != null) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.core:core:1.15.0'
+    // Exact version required by android-activity 0.6.1 (DO NOT enable prefab)
+    implementation 'androidx.games:games-activity:4.4.0'
+}
