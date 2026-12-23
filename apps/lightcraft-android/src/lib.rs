@@ -236,7 +236,7 @@ mod android_app {
                     app.ui = ui;
                 }
             }
-            app.ui = app.ui.sanitized();
+            app.ui = std::mem::take(&mut app.ui).sanitized();
             app.ui.settings.check_for_updates_at_start = false;
 
             let ui_scale = 0.95_f32;
@@ -473,8 +473,6 @@ mod android_app {
         let mut options = eframe::NativeOptions {
             android_app: Some(app),
             renderer: eframe::Renderer::Wgpu,
-            hardware_acceleration: eframe::HardwareAcceleration::Required,
-            vsync: true,
             ..Default::default()
         };
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
