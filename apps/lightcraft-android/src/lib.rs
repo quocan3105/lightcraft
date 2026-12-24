@@ -306,8 +306,44 @@ mod android_app {
         TrimMemory,
     }
 
-    /// Background watcher moving incoming SAF/Intent files into `Documents/`, watching `.trim_mem`
-    /// signals from Android `onTrimMemory`, and waking egui immediately.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GpuMode {
+        /// Dedicated Vulkan compute device separate from the window's SurfaceView queue (avoids
+        /// Adreno 730 compute + swapchain present deadlocks).
+        Separate,
+        /// Pure ARM64 NEON+dotprod+fp16 CPU develop pipeline (UI still rendered on Adreno Vulkan).
+        Cpu,
+        /// Shared window Vulkan device (zero-copy drafts; may deadlock on some Adreno drivers).
+        Window,
+    }
+
+    impl GpuMode {
+        fn load(external_root: &Path, internal_root: &Path) -> Self {
+            for p in [external_root.join(".gpu_mode"), internal_root.join(".gpu_mode")] {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    match text.trim().to_ascii_lowercase().as_str() {
+                        "cpu" | "off" | "0" => return Self::Cpu,
+                        "window" | "zerocopy" => return Self::Window,
+                        "separate" | "gpu" | "1" => return Self::Separate,
+                        _ => {}
+                    }
+                }
+            }
+            Self::Separate
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::Separate => "Vulkan GPU",
+                Self::Cpu => "ARM64 NEON CPU",
+                Self::Window => "Zero-Copy GPU",
+            }
+        }
+    }
+
+    /// Background watcher moving incoming SAF/Intent files into `Documents/` (only after their size
+    /// is stable across one tick so partial copies are never moved), watching `.trim_mem` signals
+    /// from Android `onTrimMemory`, and waking egui immediately.
     fn spawn_bg_watcher(
         watch_dirs: Vec<PathBuf>,
         docs_dir: PathBuf,
@@ -317,6 +353,7 @@ mod android_app {
     ) -> mpsc::Receiver<BgEvent> {
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("lc-bg-watch".into()).spawn(move || {
+            let mut seen_sizes: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
             while !stop.load(Ordering::Relaxed) {
                 let mut wake = false;
                 if trim_flag.exists() && std::fs::remove_file(&trim_flag).is_ok() {
@@ -325,17 +362,26 @@ mod android_app {
                     let _ = tx.send(BgEvent::TrimMemory);
                     wake = true;
                 }
+                let mut present = std::collections::HashSet::new();
                 for dir in &watch_dirs {
                     let Ok(entries) = std::fs::read_dir(dir) else { continue };
                     for entry in entries.flatten() {
                         let src = entry.path();
-                        if !src.is_file() {
+                        let Ok(meta) = std::fs::metadata(&src) else { continue };
+                        if !meta.is_file() {
                             continue;
                         }
                         let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
                         if name.starts_with('.') || name.ends_with(".tmp") {
                             continue;
                         }
+                        let size = meta.len();
+                        present.insert(src.clone());
+                        if size == 0 || seen_sizes.get(&src).copied() != Some(size) {
+                            seen_sizes.insert(src, size);
+                            continue;
+                        }
+                        seen_sizes.remove(&src);
                         let dest = unique_dest(&docs_dir, &name);
                         let moved = std::fs::rename(&src, &dest).or_else(|_| {
                             let tmp = dest.with_extension("lc_copying");
@@ -350,6 +396,7 @@ mod android_app {
                         }
                     }
                 }
+                seen_sizes.retain(|p, _| present.contains(p));
                 if wake {
                     ctx.request_repaint();
                 }
@@ -409,6 +456,7 @@ mod android_app {
 
     struct AndroidHost {
         app: LightcraftApp,
+        gpu_mode: GpuMode,
         window_textures: Option<WindowTextures>,
         trigger_open: PathBuf,
         ui_prefs_path: PathBuf,
@@ -418,6 +466,9 @@ mod android_app {
         watcher_stop: Arc<AtomicBool>,
         last_prefs_save: Instant,
         last_idle_trim: Instant,
+        last_stat_log: Instant,
+        last_completed: u64,
+        frame_count: u64,
         saved_ui_json: Vec<u8>,
         memory_budget_mib: usize,
         viewport_lock: ViewportLock,
@@ -427,7 +478,13 @@ mod android_app {
     }
 
     impl AndroidHost {
-        fn new(cc: &eframe::CreationContext<'_>, internal_root: PathBuf, external_root: PathBuf, budget: usize) -> Result<Self, String> {
+        fn new(
+            cc: &eframe::CreationContext<'_>,
+            internal_root: PathBuf,
+            external_root: PathBuf,
+            budget: usize,
+            gpu_mode: GpuMode,
+        ) -> Result<Self, String> {
             let library_dir = internal_root.join("Library");
             let docs_dir = internal_root.join("Documents");
             let fast_inbox = internal_root.join("Inbox");
@@ -449,9 +506,17 @@ mod android_app {
                 let _ = std::fs::copy(&legacy_ui_prefs, &ui_prefs_path);
             }
 
-            // Adopt the window's Vulkan device immediately on a background thread so 53 WGSL
-            // compute kernels build off the UI thread and drafts stay zero-copy in VRAM.
-            let window_textures = cc.wgpu_render_state.as_ref().map(|rs| adopt_window_device(rs, &cc.egui_ctx));
+            // Only adopt the window's Vulkan device in explicit `Window` mode; in `Separate` mode
+            // compute uses its own Vulkan device warmed up off the UI thread so Adreno 730 never
+            // deadlocks between compute passes and SurfaceView present.
+            let window_textures = if gpu_mode == GpuMode::Window {
+                cc.wgpu_render_state.as_ref().map(|rs| adopt_window_device(rs, &cc.egui_ctx))
+            } else {
+                if gpu_mode == GpuMode::Separate {
+                    lightcraft_engine::gpu::warm_up();
+                }
+                None
+            };
 
             // CRITICAL: `.with_fs().with_system_clock()` registers all native JPEG/PNG/TIFF/RAW
             // decoders and real timestamps (bare `Session::new()` has no file decoders!).
@@ -522,7 +587,9 @@ mod android_app {
             }
             app.ui = std::mem::take(&mut app.ui).sanitized();
             app.ui.settings.check_for_updates_at_start = false;
-            app.ui.settings.gpu = true;
+            app.ui.settings.gpu = gpu_mode != GpuMode::Cpu;
+            // Skip the desktop Welcome Tour modal on Android tablet so the workspace is ready immediately.
+            app.ui.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
             // On first run, cap standard/loupe previews to 1600px (crisp on Tab S8 canvas,
             // 4x faster & 4x less RAM when batch-editing dozens of 12-48 MP photos; user can
             // still raise it to 2560/Auto in Settings -> Performance).
@@ -547,13 +614,16 @@ mod android_app {
             let prefs_tx = spawn_prefs_writer(ui_prefs_path.clone());
 
             log::info!(
-                "lightcraft-android ready: budget={} MiB, workers=2, preview_limit={}px",
+                "lightcraft-android ready: mode={}, budget={} MiB, workers=2, preview_limit={}px, catalog={}",
+                gpu_mode.label(),
                 budget >> 20,
-                app.ui.settings.preview_limit
+                app.ui.settings.preview_limit,
+                app.session.catalog.len(),
             );
 
             Ok(Self {
                 app,
+                gpu_mode,
                 window_textures,
                 trigger_open,
                 ui_prefs_path,
@@ -563,6 +633,9 @@ mod android_app {
                 watcher_stop,
                 last_prefs_save: Instant::now(),
                 last_idle_trim: Instant::now(),
+                last_stat_log: Instant::now(),
+                last_completed: 0,
+                frame_count: 0,
                 saved_ui_json,
                 memory_budget_mib: budget >> 20,
                 viewport_lock: ViewportLock::default(),
@@ -716,12 +789,12 @@ mod android_app {
 
             if self.show_perf {
                 let p = self.app.perf;
-                let mode = if self.app.renderer.has_screen_textures() { "Zero-Copy GPU" } else { "GPU" };
+                let mode = if self.app.renderer.has_screen_textures() { "Zero-Copy GPU" } else { self.gpu_mode.label() };
                 let text = format!(
-                    "ARM64 {mode} · {:.0} fps · {:.1} ms (ui {:.1}) · RSS {}M / budget {}M · {} photos",
+                    "ARM64 {mode} · {:.0} fps · {:.1} ms (render {:.1}) · RSS {}M / {}M · {} photos",
                     p.fps,
                     p.host_frame_ms.unwrap_or(p.update_ms),
-                    p.frame_ms,
+                    self.app.renderer.last_main_ms,
                     current_rss_mib(),
                     self.memory_budget_mib,
                     self.app.session.catalog.len(),
@@ -773,6 +846,10 @@ mod android_app {
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+            self.frame_count += 1;
+            if self.frame_count <= 3 {
+                log::info!("lightcraft-android: ui frame #{} begin (catalog={})", self.frame_count, self.app.session.catalog.len());
+            }
             self.app.perf.host_frame_ms = frame.info().cpu_usage.map(|s| f64::from(s) * 1000.0);
             if lightcraft_engine::gpu::on_window_device()
                 && let Some(t) = self.window_textures.take()
@@ -784,6 +861,21 @@ mod android_app {
             self.app.ui(ui);
             self.viewport_lock.enforce(&mut self.app.ui);
             self.draw_tablet_bar(&ctx);
+            if self.frame_count <= 3 {
+                log::info!("lightcraft-android: ui frame #{} end", self.frame_count);
+            }
+            let done = self.app.renderer.completed;
+            if done != self.last_completed && self.last_stat_log.elapsed() >= Duration::from_secs(2) {
+                self.last_completed = done;
+                self.last_stat_log = Instant::now();
+                log::info!(
+                    "lightcraft-android: renders_done={} thumbs={} last_main={:.1}ms rss={}MiB",
+                    done,
+                    self.app.renderer.thumbs_made,
+                    self.app.renderer.last_main_ms,
+                    current_rss_mib(),
+                );
+            }
         }
 
         fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -843,10 +935,11 @@ mod android_app {
         let external_root = app.external_data_path().unwrap_or_else(|| internal_root.clone());
 
         let budget = adaptive_memory_budget();
+        let gpu_mode = GpuMode::load(&external_root, &internal_root);
         let _ = lightcraft_engine::config::set_profile_root(internal_root.clone());
         lightcraft_engine::memory::set_release_hook(android_purge_allocator);
         lightcraft_engine::memory::set_budget(budget);
-        lightcraft_engine::gpu::set_enabled(true);
+        lightcraft_engine::gpu::set_enabled(gpu_mode != GpuMode::Cpu);
 
         let mut options = eframe::NativeOptions {
             android_app: Some(app),
@@ -860,26 +953,32 @@ mod android_app {
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
             create.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
             create.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
-            // Full Adreno 730 Vulkan limits so `adopt_window_device` succeeds, paired with
-            // `MemoryHints::MemoryUsage` to avoid oversized Vulkan allocator slabs on 8 GB tablets.
+            // Use `MemoryHints::MemoryUsage` to keep Vulkan allocator slabs lean on 8 GB tablets;
+            // request full adapter limits only when `Window` zero-copy compute mode is selected.
             let default_desc = create.device_descriptor.clone();
+            let need_compute_limits = gpu_mode == GpuMode::Window;
             create.device_descriptor = Arc::new(move |adapter| {
                 if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
                     return default_desc(adapter);
                 }
-                eframe::wgpu::DeviceDescriptor {
-                    label: Some("lightcraft android window"),
-                    required_limits: adapter.limits(),
-                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
-                    ..Default::default()
-                }
+                let mut desc = if need_compute_limits {
+                    eframe::wgpu::DeviceDescriptor {
+                        label: Some("lightcraft android window"),
+                        required_limits: adapter.limits(),
+                        ..Default::default()
+                    }
+                } else {
+                    default_desc(adapter)
+                };
+                desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+                desc
             });
         }
 
         if let Err(e) = eframe::run_native(
             "LightCraft",
             options,
-            Box::new(move |cc| Ok(Box::new(AndroidHost::new(cc, internal_root, external_root, budget)?))),
+            Box::new(move |cc| Ok(Box::new(AndroidHost::new(cc, internal_root, external_root, budget, gpu_mode)?))),
         ) {
             log::error!("lightcraft-android terminated with error: {e}");
         }
