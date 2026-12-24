@@ -329,7 +329,7 @@ mod android_app {
                     }
                 }
             }
-            Self::Separate
+            Self::Window
         }
 
         fn label(self) -> &'static str {
@@ -592,9 +592,20 @@ mod android_app {
             app.ui.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
             // On first run, cap standard/loupe previews to 1600px (crisp on Tab S8 canvas,
             // 4x faster & 4x less RAM when batch-editing dozens of 12-48 MP photos; user can
-            // still raise it to 2560/Auto in Settings -> Performance).
-            if first_run && app.ui.settings.preview_limit == 0 {
-                app.ui.settings.preview_limit = 1600;
+            // still raise it to 2560/Auto in Settings -> Performance) and disable desktop's
+            // whole-library background preview churn while keeping 1-photo-ahead prefetch for
+            // instant next-photo stepping.
+            if first_run {
+                if app.ui.settings.preview_limit == 0 {
+                    app.ui.settings.preview_limit = 1600;
+                }
+                app.ui.settings.background_prep.culling.previews = false;
+                app.ui.settings.background_prep.culling.ahead = 1;
+                app.ui.settings.background_prep.culling.eye_ahead = 0;
+                app.ui.settings.background_prep.library.previews = false;
+                app.ui.settings.background_prep.library.ahead = 1;
+                app.ui.settings.background_prep.library.eye_ahead = 0;
+                app.ui.settings.background_prep.develop.ahead = 1;
             }
 
             if app.session.catalog.is_empty() {
@@ -683,10 +694,11 @@ mod android_app {
             if busy {
                 return;
             }
-            // Gently release freed Scudo pages & oversized GPU pool every 20s when idle.
-            if self.last_idle_trim.elapsed() >= Duration::from_secs(20) {
+            // Gently release freed Scudo pages & oversized GPU pool every 6s when idle
+            // so 8 GB tablets never accumulate resident buffers between batch edits.
+            if self.last_idle_trim.elapsed() >= Duration::from_secs(6) {
                 self.last_idle_trim = Instant::now();
-                lightcraft_engine::gpu::trim_pool(32 << 20);
+                lightcraft_engine::gpu::trim_pool(16 << 20);
                 lightcraft_engine::memory::release();
             }
             if self.last_prefs_save.elapsed() < Duration::from_secs(10) {
