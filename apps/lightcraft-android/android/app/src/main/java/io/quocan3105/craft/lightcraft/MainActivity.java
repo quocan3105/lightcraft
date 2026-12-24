@@ -2,12 +2,16 @@ package io.quocan3105.craft.lightcraft;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.view.Display;
 import android.view.View;
@@ -20,10 +24,15 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.google.androidgamesdk.GameActivity;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends GameActivity {
     private static final int REQ_OPEN_DOCUMENT = 9101;
@@ -34,6 +43,7 @@ public class MainActivity extends GameActivity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioPool = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean gallerySyncing = new AtomicBoolean(false);
     private boolean polling = false;
 
     private final Runnable pollPickTrigger = new Runnable() {
@@ -46,10 +56,80 @@ public class MainActivity extends GameActivity {
                 if (flag.exists() && flag.delete()) {
                     launchSafPicker();
                 }
+                File galleryDir = new File(root, ".gallery_out");
+                if (galleryDir.isDirectory() && gallerySyncing.compareAndSet(false, true)) {
+                    ioPool.execute(() -> {
+                        try {
+                            syncExportsToGallery(galleryDir);
+                        } finally {
+                            gallerySyncing.set(false);
+                        }
+                    });
+                }
             }
             handler.postDelayed(this, 200);
         }
     };
+
+    private static String mimeForImage(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".tif") || lower.endsWith(".tiff")) return "image/tiff";
+        if (lower.endsWith(".dng")) return "image/x-adobe-dng";
+        return null;
+    }
+
+    private void syncExportsToGallery(File galleryDir) {
+        File[] markers = galleryDir.listFiles((d, n) -> n.endsWith(".path"));
+        if (markers == null || markers.length == 0) return;
+        ContentResolver resolver = getContentResolver();
+        for (File marker : markers) {
+            try {
+                byte[] raw = new byte[(int) Math.min(marker.length(), 4096)];
+                try (FileInputStream fin = new FileInputStream(marker)) {
+                    int n = fin.read(raw);
+                    if (n <= 0) {
+                        marker.delete();
+                        continue;
+                    }
+                    String exportPath = new String(raw, 0, n, StandardCharsets.UTF_8).trim();
+                    File src = new File(exportPath);
+                    if (src.isFile() && src.length() > 0) {
+                        String mime = mimeForImage(src.getName());
+                        if (mime != null) {
+                            ContentValues values = new ContentValues();
+                            values.put(MediaStore.Images.Media.DISPLAY_NAME, src.getName());
+                            values.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                            values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/LightCraft");
+                            values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                            Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                            if (uri != null) {
+                                try (InputStream in = new FileInputStream(src);
+                                     OutputStream out = resolver.openOutputStream(uri)) {
+                                    if (out != null) {
+                                        byte[] buf = new byte[131072];
+                                        int read;
+                                        while ((read = in.read(buf)) > 0) out.write(buf, 0, read);
+                                        out.flush();
+                                    }
+                                } finally {
+                                    ContentValues done = new ContentValues();
+                                    done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                                    resolver.update(uri, done, null, null);
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                marker.delete();
+            }
+        }
+    }
 
     private void enableHighestRefreshRate() {
         try {
@@ -128,6 +208,19 @@ public class MainActivity extends GameActivity {
         return "import_" + System.currentTimeMillis() + ".bin";
     }
 
+    private static File uniqueFile(File dir, String name) {
+        File candidate = new File(dir, name);
+        if (!candidate.exists()) return candidate;
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 10000; i++) {
+            File next = new File(dir, stem + "_" + i + ext);
+            if (!next.exists()) return next;
+        }
+        return candidate;
+    }
+
     private void copyUriToInbox(final Uri uri) {
         ioPool.execute(() -> {
             File root = getFilesDir();
@@ -136,8 +229,8 @@ public class MainActivity extends GameActivity {
             File inbox = new File(root, "Inbox");
             if (!inbox.exists()) inbox.mkdirs();
             String name = queryDisplayName(uri);
-            File tmp = new File(inbox, "." + name + ".tmp");
-            File dst = new File(inbox, name);
+            File dst = uniqueFile(inbox, name);
+            File tmp = new File(inbox, "." + dst.getName() + ".tmp");
             try (InputStream in = getContentResolver().openInputStream(uri);
                  FileOutputStream out = new FileOutputStream(tmp)) {
                 if (in == null) return;

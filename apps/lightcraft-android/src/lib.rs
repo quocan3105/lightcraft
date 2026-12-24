@@ -20,7 +20,7 @@
 #[cfg(target_os = "android")]
 mod android_app {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
@@ -539,11 +539,33 @@ mod android_app {
             }
 
             let trigger_open = internal_root.join(".pick_open");
+            let gallery_out_dir = internal_root.join(".gallery_out");
+            let _ = std::fs::create_dir_all(&gallery_out_dir);
             let trigger_for_service = trigger_open.clone();
             let exports_for_write = exports_dir.clone();
             let exports_for_shared = exports_dir.clone();
+            let gallery_for_write = gallery_out_dir.clone();
+            let gallery_for_shared = gallery_out_dir.clone();
             let docs_str = docs_dir.to_string_lossy().into_owned();
             let exports_str = exports_dir.to_string_lossy().into_owned();
+            let exports_for_pick = exports_str.clone();
+
+            // Android has no $HOME env var, so desktop's `default_export_dir()` returns "" and
+            // disables the Export button. Pre-seed `last_export.dir` with our writable Exports
+            // folder (which MainActivity automatically mirrors to Samsung Gallery Pictures/LightCraft).
+            let missing_export_dir = session
+                .last_export
+                .as_ref()
+                .and_then(|v| v.get("dir"))
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty());
+            if missing_export_dir {
+                let mut prev = session.last_export.clone().unwrap_or_else(|| json!({}));
+                if let Some(obj) = prev.as_object_mut() {
+                    obj.insert("dir".into(), json!(exports_str.clone()));
+                }
+                session.last_export = Some(prev);
+            }
 
             let mut services = Services {
                 local_places: Some(vec![
@@ -555,8 +577,9 @@ mod android_app {
                     let _ = std::fs::write(&trigger_for_service, b"image/*,*/*");
                     Vec::new()
                 })),
-                write: Some(Box::new(move |path: &str, bytes: &[u8]| write_export(&exports_for_write, path, bytes))),
-                write_shared: Some(Arc::new(move |path: &str, bytes: &[u8]| write_export(&exports_for_shared, path, bytes))),
+                pick_folder: Some(Box::new(move || Some(exports_for_pick.clone()))),
+                write: Some(Box::new(move |path: &str, bytes: &[u8]| write_export(&exports_for_write, &gallery_for_write, path, bytes))),
+                write_shared: Some(Arc::new(move |path: &str, bytes: &[u8]| write_export(&exports_for_shared, &gallery_for_shared, path, bytes))),
                 png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
                     lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default())
                         .unwrap_or_default()
@@ -761,6 +784,9 @@ mod android_app {
                                     {
                                         let _ = self.app.run("develop.autoSync", json!({}));
                                     }
+                                    if ui.add(egui::Button::new(egui::RichText::new("Export").size(11.5).color(text_col)).fill(active_fill)).clicked() {
+                                        let _ = self.app.run("dialog.export", json!({}));
+                                    }
                                 }
                                 if in_loupe || self.viewport_lock.blocks_zoom() {
                                     let zl = if self.viewport_lock.blocks_zoom() { "Lock Zoom" } else { "Zoom" };
@@ -911,7 +937,9 @@ mod android_app {
         }
     }
 
-    fn write_export(exports_dir: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
+    static GALLERY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn write_export(exports_dir: &Path, gallery_out_dir: &Path, path: &str, bytes: &[u8]) -> Result<(), String> {
         let p = Path::new(path);
         let target = if p.is_absolute() && p.parent().is_some_and(|par| par.exists()) {
             p.to_path_buf()
@@ -922,7 +950,15 @@ mod android_app {
         if let Some(parent) = target.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::write(&target, bytes).map_err(|e| format!("write {}: {e}", target.display()))
+        std::fs::write(&target, bytes).map_err(|e| format!("write {}: {e}", target.display()))?;
+        // Notify MainActivity to mirror the exported image into Samsung Gallery (Pictures/LightCraft).
+        let seq = GALLERY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = gallery_out_dir.join(format!(".{seq}.tmp"));
+        let marker = gallery_out_dir.join(format!("{seq}.path"));
+        if std::fs::write(&tmp, target.to_string_lossy().as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &marker);
+        }
+        Ok(())
     }
 
     fn unique_dest(dir: &Path, name: &str) -> PathBuf {
