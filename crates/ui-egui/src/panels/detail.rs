@@ -1875,6 +1875,69 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
     if zoomed && resp.dragged() {
         pan_image(app, canvas, img, resp.drag_delta());
     }
+    #[cfg(target_os = "android")]
+    android_loupe_swipe(app, resp, zoomed);
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Default)]
+struct LoupeSwipe {
+    origin: Option<Pos2>,
+    last: Option<Pos2>,
+    multi_touch: bool,
+}
+
+/// Touch swipe navigation on the unzoomed Detail canvas (Android tablets):
+/// - Swipe left: next photo (`library.next`)
+/// - Swipe right: previous photo (`library.previous`)
+/// - Swipe down: close back to Photo Grid (`view.photoGrid`)
+#[cfg(target_os = "android")]
+fn android_loupe_swipe(app: &mut LightcraftApp, resp: &egui::Response, zoomed: bool) {
+    let key = egui::Id::unique("lc-android-loupe-swipe");
+    let eligible = !zoomed
+        && app.ui.view == crate::state::ViewMode::Detail
+        && app.ui.tool.is_empty()
+        && !matches!(app.ui.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
+    if !eligible {
+        resp.ctx.data_mut(|d| d.remove::<LoupeSwipe>(key));
+        return;
+    }
+    // Read input BEFORE touching `data_mut` (nested locks deadlock native RwLock).
+    let (press_origin, latest_pos, multi_touch) = resp.ctx.input(|i| {
+        (
+            i.pointer.press_origin(),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            i.multi_touch().is_some(),
+        )
+    });
+    if resp.drag_started() {
+        let state = LoupeSwipe { origin: press_origin.or(latest_pos), last: latest_pos, multi_touch };
+        resp.ctx.data_mut(|d| d.insert_temp(key, state));
+    } else if resp.dragged() {
+        let mut state = resp.ctx.data(|d| d.get_temp::<LoupeSwipe>(key)).unwrap_or(LoupeSwipe {
+            origin: press_origin.or(latest_pos),
+            last: latest_pos,
+            multi_touch,
+        });
+        state.last = latest_pos.or(state.last);
+        state.multi_touch |= multi_touch;
+        resp.ctx.data_mut(|d| d.insert_temp(key, state));
+    } else if resp.drag_stopped() {
+        let state = resp.ctx.data_mut(|d| d.remove_temp::<LoupeSwipe>(key));
+        if let Some(state) = state
+            && !state.multi_touch
+            && let (Some(start), Some(end)) = (state.origin, latest_pos.or(state.last))
+        {
+            let delta = end - start;
+            if delta.x < -72.0 && delta.x.abs() > delta.y.abs() * 1.4 {
+                let _ = app.run("library.next", json!({}));
+            } else if delta.x > 72.0 && delta.x.abs() > delta.y.abs() * 1.4 {
+                let _ = app.run("library.previous", json!({}));
+            } else if delta.y > 105.0 && delta.y > delta.x.abs() * 1.6 {
+                let _ = app.run("view.photoGrid", json!({}));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

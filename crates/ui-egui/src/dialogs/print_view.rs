@@ -250,7 +250,30 @@ pub fn body(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) -> bool {
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(vec2(SETTINGS_W, height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_size(vec2(SETTINGS_W, height));
-            egui::ScrollArea::vertical().id_salt("print-settings").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+            let touch_mode = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+            let scroll_rect = ui.available_rect_before_wrap();
+            let real_pass = !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()));
+            let touch_dy = if touch_mode && real_pass {
+                crate::panels::right::step_touch_scroll(
+                    ui.ctx(),
+                    egui::Id::unique("print-settings-touch-scroll"),
+                    None,
+                    scroll_rect,
+                    false,
+                    |_| false,
+                )
+                .0
+            } else {
+                0.0
+            };
+            let mut print_scroll = egui::ScrollArea::vertical().id_salt("print-settings").max_height(height).auto_shrink([false, false]);
+            if touch_mode {
+                print_scroll = print_scroll.scroll_source(crate::panels::right::TOUCH_SAFE_SCROLL);
+            }
+            print_scroll.show(ui, |ui| {
+                if touch_dy != 0.0 {
+                    ui.scroll_with_delta_animation(vec2(0.0, touch_dy), egui::style::ScrollAnimation::none());
+                }
                 ui.set_width(SETTINGS_W - 14.0);
                 close = settings(app, ui, t, &mut pu, &st, ids.len());
             });

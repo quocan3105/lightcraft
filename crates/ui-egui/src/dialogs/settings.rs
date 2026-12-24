@@ -249,15 +249,37 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
         // line or two too long looks cut off, not scrollable.
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
         let salt = if found.is_some() { "found" } else { shown.as_str() };
-        let area = egui::ScrollArea::vertical()
+        let touch_mode = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+        let scroll_rect = ui.available_rect_before_wrap();
+        let real_pass = !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()));
+        let touch_dy = if touch_mode && real_pass {
+            crate::panels::right::step_touch_scroll(
+                ui.ctx(),
+                egui::Id::unique(("settings-touch-scroll", salt)),
+                None,
+                scroll_rect,
+                false,
+                |_| false,
+            )
+            .0
+        } else {
+            0.0
+        };
+        let mut scroll_area = egui::ScrollArea::vertical()
             .id_salt(("settings-page", salt))
             .max_height(height)
             .min_scrolled_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(2.0);
-                page(ui);
-            });
+            .auto_shrink([false, false]);
+        if touch_mode {
+            scroll_area = scroll_area.scroll_source(crate::panels::right::TOUCH_SAFE_SCROLL);
+        }
+        let area = scroll_area.show(ui, |ui| {
+            if touch_dy != 0.0 {
+                ui.scroll_with_delta_animation(egui::vec2(0.0, touch_dy), egui::style::ScrollAnimation::none());
+            }
+            ui.add_space(2.0);
+            page(ui);
+        });
         register(ui, "settings:pageRoom", area.inner_rect);
     }
     // A section chosen from what was found: its tab opens (on the next frame, as a clicked tab

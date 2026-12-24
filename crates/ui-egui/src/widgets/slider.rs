@@ -223,9 +223,11 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
     // A row in use runs as a plain view: the framework keys a memoized view by none of its field's own menu, typed
     // draft or gesture state, so a replay could keep showing the row as it was before a right click.
-    // Touch and stylus presses (finger, Apple Pencil, S Pen) have no prior hover or can drift vertically off the
-    // thin 22px track mid-drag, so check press_origin/interact_pos/latest_pos with a forgiving vertical halo too.
-    let engaged = ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|e| row_engaged(ui, e));
+    // Touch and stylus presses (finger, Apple Pencil, S Pen) have no prior hover and can drift vertically off the
+    // thin track mid-drag, so bypass MemoView on touchscreens so every visible slider is always live.
+    let touch_screen = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+    let engaged = touch_screen
+        || ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|e| row_engaged(ui, e));
     let (_, record) = craft::ui::runtime::inspect::record(ui, row.record.unwrap_or_else(|| id.with("record")), |ui| {
         if engaged {
             let mut props = props;
@@ -292,8 +294,12 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
         ui,
         |set| {
             set.wheel = Some(WheelScope::Directional);
-            // Lightroom's dense rows: the caption line and the track at the small control size
-            set.size = Some(craft::theme::ControlSize::Sm);
+            // Comfortable touch/stylus thumb & target on Android tablets; Lightroom's dense small rows on desktop.
+            #[cfg(target_os = "android")]
+            let size = craft::theme::ControlSize::Md;
+            #[cfg(not(target_os = "android"))]
+            let size = craft::theme::ControlSize::Sm;
+            set.size = Some(size);
         },
         |ui| {
             egui::Frame::NONE

@@ -26,7 +26,7 @@ mod android_app {
 
     use android_activity::AndroidApp;
     use lightcraft_engine::Session;
-    use lightcraft_ui_egui::state::{RightPanel, UiState, ViewMode, Zoom};
+    use lightcraft_ui_egui::state::{BeforeAfter, UiState, ViewMode, Zoom};
     use lightcraft_ui_egui::{LightcraftApp, Services};
     use serde_json::json;
 
@@ -225,82 +225,6 @@ mod android_app {
         }
     }
 
-    /// Separates horizontal slider drags from vertical panel scrolls on Android touchscreens.
-    #[derive(Clone, Copy, Debug, Default)]
-    struct RightPanelTouchFilter {
-        origin: Option<(f32, f32)>,
-        mode: TouchPanelMode,
-    }
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    enum TouchPanelMode {
-        #[default]
-        Idle,
-        Pending,
-        Slider,
-        VerticalScroll,
-    }
-
-    impl RightPanelTouchFilter {
-        fn filter(&mut self, raw: &mut egui::RawInput, right_left: Option<f32>, slider_active: bool) {
-            raw.events.retain(|ev| match ev {
-                egui::Event::Touch { phase, pos, .. } => {
-                    let p = match phase {
-                        egui::TouchPhase::Start => 0,
-                        egui::TouchPhase::Move => 1,
-                        egui::TouchPhase::End | egui::TouchPhase::Cancel => 2,
-                    };
-                    self.should_keep(p, pos.x, pos.y, right_left, slider_active)
-                }
-                _ => true,
-            });
-        }
-
-        fn should_keep(&mut self, phase: u8, x: f32, y: f32, right_left: Option<f32>, slider_active: bool) -> bool {
-            if phase == 2 {
-                self.origin = None;
-                self.mode = TouchPanelMode::Idle;
-                return true;
-            }
-            let in_right = right_left.is_some_and(|left| x >= left);
-            if phase == 0 {
-                if slider_active {
-                    self.origin = Some((x, y));
-                    self.mode = TouchPanelMode::Slider;
-                    return false;
-                }
-                if in_right {
-                    self.origin = Some((x, y));
-                    self.mode = TouchPanelMode::Pending;
-                    return true;
-                }
-                self.origin = None;
-                self.mode = TouchPanelMode::Idle;
-                return true;
-            }
-            if slider_active || self.mode == TouchPanelMode::Slider {
-                self.mode = TouchPanelMode::Slider;
-                return false;
-            }
-            if self.mode == TouchPanelMode::Pending
-                && let Some((x0, y0)) = self.origin
-            {
-                let dx = (x - x0).abs();
-                let dy = (y - y0).abs();
-                if dx >= 4.0 && dx >= dy {
-                    self.mode = TouchPanelMode::Slider;
-                    return false;
-                }
-                if dy >= 12.0 && dy > dx * 1.35 {
-                    self.mode = TouchPanelMode::VerticalScroll;
-                    return true;
-                }
-                return false;
-            }
-            true
-        }
-    }
-
     enum BgEvent {
         ImportPath(String),
         TrimMemory,
@@ -472,7 +396,6 @@ mod android_app {
         saved_ui_json: Vec<u8>,
         memory_budget_mib: usize,
         viewport_lock: ViewportLock,
-        touch_filter: RightPanelTouchFilter,
         ui_scale: f32,
         show_perf: bool,
     }
@@ -623,12 +546,19 @@ mod android_app {
                     app.ui.settings.preview_limit = 1600;
                 }
                 app.ui.settings.background_prep.culling.previews = false;
-                app.ui.settings.background_prep.culling.ahead = 1;
+                app.ui.settings.background_prep.culling.ahead = 2;
                 app.ui.settings.background_prep.culling.eye_ahead = 0;
                 app.ui.settings.background_prep.library.previews = false;
-                app.ui.settings.background_prep.library.ahead = 1;
+                app.ui.settings.background_prep.library.ahead = 2;
                 app.ui.settings.background_prep.library.eye_ahead = 0;
-                app.ui.settings.background_prep.develop.ahead = 1;
+                app.ui.settings.background_prep.develop.ahead = 2;
+            } else {
+                // Keep 2 neighbor photos silently pre-decoded at 1600px for instant swipe stepping
+                // without enabling heavy whole-library background preview churn.
+                if !app.ui.settings.background_prep.library.previews {
+                    app.ui.settings.background_prep.library.ahead = app.ui.settings.background_prep.library.ahead.max(2);
+                }
+                app.ui.settings.background_prep.develop.ahead = app.ui.settings.background_prep.develop.ahead.max(2);
             }
 
             if app.session.catalog.is_empty() {
@@ -673,7 +603,6 @@ mod android_app {
                 saved_ui_json,
                 memory_budget_mib: budget >> 20,
                 viewport_lock: ViewportLock::default(),
-                touch_filter: RightPanelTouchFilter::default(),
                 ui_scale,
                 show_perf: false,
             })
@@ -756,6 +685,27 @@ mod android_app {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                if in_loupe {
+                                    if ui.add(egui::Button::new(egui::RichText::new("Grid").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        let _ = self.app.run("view.photoGrid", json!({}));
+                                    }
+                                    if ui.add(egui::Button::new(egui::RichText::new("<").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        let _ = self.app.run("library.previous", json!({}));
+                                    }
+                                    if ui.add(egui::Button::new(egui::RichText::new(">").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        let _ = self.app.run("library.next", json!({}));
+                                    }
+                                    let ba_on = self.app.ui.before_after != BeforeAfter::Off;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("B/A").size(11.5).color(text_col))
+                                                .fill(if ba_on { active_fill } else { idle_fill }),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.app.run("view.beforeAfter", json!({}));
+                                    }
+                                }
                                 if ui.add(egui::Button::new(egui::RichText::new("Import").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
                                     let _ = std::fs::write(&self.trigger_open, b"image/*,*/*");
                                 }
@@ -881,11 +831,6 @@ mod android_app {
                     _ => true,
                 });
             }
-            let right_left = (self.app.ui.right != RightPanel::None)
-                .then(|| raw.screen_rect.map(|r| r.right() - self.app.ui.right_width.max(260.0) - 44.0))
-                .flatten();
-            let slider_active = self.app.session.interaction.is_some() || self.app.ui.dragging_control.is_some();
-            self.touch_filter.filter(raw, right_left, slider_active);
             self.app.raw_input_hook(ctx, raw);
         }
 
