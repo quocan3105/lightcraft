@@ -530,16 +530,17 @@ fn publish(
     } else if keyed && number_focus.is_none() && ui.input(|input| input.pointer.any_released()) {
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
-    ctx.data_mut(|data| {
-        // Keep the row live throughout a touch/stylus drag even if the pointer moves above or below the slider track.
-        let dragging_here = events.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. }))
-            || ui.input(|input| {
-                input.pointer.any_down()
-                    && input.pointer.press_origin().is_some_and(|pos| engaged.rect.expand(14.0).contains(pos))
-            });
-        engaged.held |= dragging_here;
-        data.insert_temp(id.with("engaged"), engaged);
-    });
+    // Keep the row live throughout a touch/stylus drag even if the pointer moves above or below the slider track.
+    // IMPORTANT: read `ui.input(...)` BEFORE `ctx.data_mut(...)` — nesting `ui.input` inside `ctx.data_mut`
+    // deadlocks `egui::Context`'s non-reentrant `RwLock` on native targets.
+    let dragging_here = events.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. }))
+        || ui.input(|input| {
+            input.pointer.any_down()
+                && engaged.rect.is_finite()
+                && input.pointer.press_origin().is_some_and(|pos| engaged.rect.expand(14.0).contains(pos))
+        });
+    engaged.held |= dragging_here;
+    ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
     (track, value)
 }
 

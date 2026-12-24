@@ -711,7 +711,7 @@ mod android_app {
             let auto_sync = self.app.session.auto_sync;
 
             egui::Area::new(egui::Id::new("lightcraft_android_bar"))
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -34.0))
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -52.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -725,6 +725,12 @@ mod android_app {
                                     let _ = std::fs::write(&self.trigger_open, b"image/*,*/*");
                                 }
                                 if has_photos {
+                                    if ui.add(egui::Button::new(egui::RichText::new("All").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        let _ = self.app.run("library.selectAll", json!({}));
+                                    }
+                                    if ui.add(egui::Button::new(egui::RichText::new("Auto").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
+                                        let _ = self.app.run("develop.auto", json!({}));
+                                    }
                                     if ui.add(egui::Button::new(egui::RichText::new("Copy").size(11.5).color(text_col)).fill(idle_fill)).clicked() {
                                         let _ = self.app.run("develop.copy", json!({}));
                                     }

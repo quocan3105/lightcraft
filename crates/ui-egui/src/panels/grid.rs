@@ -469,7 +469,13 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    // Cap retained off-screen thumbnail textures on Android tablets (8 GB shared RAM/VRAM)
+    // so scrolling through hundreds of photos never spikes GPU memory; disk cache refills fast.
+    #[cfg(target_os = "android")]
+    const MAX_THUMB_TEXTURES: usize = 96;
+    #[cfg(not(target_os = "android"))]
+    const MAX_THUMB_TEXTURES: usize = 600;
+    app.renderer.evict_thumbs(&visible_ids, MAX_THUMB_TEXTURES);
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
