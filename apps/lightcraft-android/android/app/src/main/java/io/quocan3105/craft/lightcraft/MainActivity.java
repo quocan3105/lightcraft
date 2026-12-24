@@ -183,6 +183,21 @@ public class MainActivity extends GameActivity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            ioPool.execute(() -> {
+                File root = getFilesDir();
+                if (root != null) {
+                    try (FileOutputStream out = new FileOutputStream(new File(root, ".trim_mem"))) {
+                        out.write(String.valueOf(level).getBytes());
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+    }
+
+    @Override
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
