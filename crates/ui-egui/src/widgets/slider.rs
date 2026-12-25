@@ -223,9 +223,11 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     // The record stays outside the view: a replay adds the settled row's parts to it, so every pass still names them.
     // A row in use runs as a plain view: the framework keys a memoized view by none of its field's own menu, typed
     // draft or gesture state, so a replay could keep showing the row as it was before a right click.
-    // Touch and stylus presses (finger, Apple Pencil, S Pen) have no prior hover or can drift vertically off the
-    // thin 22px track mid-drag, so check press_origin/interact_pos/latest_pos with a forgiving vertical halo too.
-    let engaged = ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|e| row_engaged(ui, e));
+    // Touch and stylus presses (finger, Apple Pencil, S Pen) have no prior hover and can drift vertically off the
+    // thin track mid-drag, so bypass MemoView on touchscreens so every visible slider is always live.
+    let touch_screen = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+    let engaged = touch_screen
+        || ui.data(|data| data.get_temp::<Engaged>(id.with("engaged"))).is_some_and(|e| row_engaged(ui, e));
     let (_, record) = craft::ui::runtime::inspect::record(ui, row.record.unwrap_or_else(|| id.with("record")), |ui| {
         if engaged {
             let mut props = props;
@@ -530,16 +532,17 @@ fn publish(
     } else if keyed && number_focus.is_none() && ui.input(|input| input.pointer.any_released()) {
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
-    ctx.data_mut(|data| {
-        // Keep the row live throughout a touch/stylus drag even if the pointer moves above or below the slider track.
-        let dragging_here = events.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. }))
-            || ui.input(|input| {
-                input.pointer.any_down()
-                    && input.pointer.press_origin().is_some_and(|pos| engaged.rect.expand(14.0).contains(pos))
-            });
-        engaged.held |= dragging_here;
-        data.insert_temp(id.with("engaged"), engaged);
-    });
+    // Keep the row live throughout a touch/stylus drag even if the pointer moves above or below the slider track.
+    // IMPORTANT: read `ui.input(...)` BEFORE `ctx.data_mut(...)` — nesting `ui.input` inside `ctx.data_mut`
+    // deadlocks `egui::Context`'s non-reentrant `RwLock`.
+    let dragging_here = events.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. }))
+        || ui.input(|input| {
+            input.pointer.any_down()
+                && engaged.rect.is_finite()
+                && input.pointer.press_origin().is_some_and(|pos| engaged.rect.expand(14.0).contains(pos))
+        });
+    engaged.held |= dragging_here;
+    ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
     (track, value)
 }
 

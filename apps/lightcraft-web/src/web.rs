@@ -181,13 +181,12 @@ fn copy_file_paths(paths: &[String], finished: Box<dyn FnOnce(bool)>) {
     });
 }
 
-/// Offer `bytes` as a download named after `path`.
-fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+/// Trigger a standard `<a download>` for `bytes` named `name` with `mime`.
+fn anchor_download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
     let e = |e: JsValue| format!("download failed: {e:?}");
     let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let opts = web_sys::BlobPropertyBag::new();
-    let name = download_name(path);
-    opts.set_type(crate::store::mime_for(name));
+    opts.set_type(mime);
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&arr, &opts).map_err(e)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(e)?;
     let doc = window().and_then(|w| w.document()).ok_or("no document")?;
@@ -201,6 +200,65 @@ fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
     });
     if let Some(w) = window() {
         let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 5000);
+    }
+    Ok(())
+}
+
+/// On iPadOS Safari, try `navigator.share({ files })` so exported photos can save directly to
+/// Apple Photos, Files, or AirDrop; if unsupported or rejected (other than user cancel), falls
+/// back cleanly to `<a download>`.
+fn try_ipad_share(name: &str, mime: &str, bytes: &[u8]) -> bool {
+    if !crate::tablet::is_ios_tablet() {
+        return false;
+    }
+    let Some(w) = window() else { return false };
+    let nav = w.navigator();
+    let Ok(share_fn) = js_sys::Reflect::get(&nav, &"share".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(can_share_fn) = js_sys::Reflect::get(&nav, &"canShare".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let Ok(file_ctor) = js_sys::Reflect::get(&w, &"File".into()).and_then(|v| v.dyn_into::<js_sys::Function>()) else {
+        return false;
+    };
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
+    let bag = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&bag, &"type".into(), &mime.into());
+    let ctor_args = js_sys::Array::of3(&parts, &name.into(), &bag);
+    let Ok(file) = js_sys::Reflect::construct(&file_ctor, &ctor_args) else {
+        return false;
+    };
+    let files = js_sys::Array::of1(&file);
+    let payload = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&payload, &"files".into(), &files);
+    let _ = js_sys::Reflect::set(&payload, &"title".into(), &name.into());
+    if !can_share_fn.call1(&nav, &payload).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    let Ok(promise) = share_fn.call1(&nav, &payload).and_then(|v| v.dyn_into::<js_sys::Promise>()) else {
+        return false;
+    };
+    let fallback_name = name.to_string();
+    let fallback_mime = mime.to_string();
+    let fallback_bytes = bytes.to_vec();
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
+            let err_name = js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+            if err_name != "AbortError" {
+                let _ = anchor_download(&fallback_name, &fallback_mime, &fallback_bytes);
+            }
+        }
+    });
+    true
+}
+
+/// Offer `bytes` as a download (or native iPadOS Share Sheet) named after `path`.
+fn download(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let name = download_name(path);
+    let mime = crate::store::mime_for(name);
+    if !try_ipad_share(name, mime, bytes) {
+        anchor_download(name, mime, bytes)?;
     }
     log::info!("exported {name} ({} bytes)", bytes.len());
     Ok(())
@@ -550,7 +608,6 @@ struct WebApp {
     ui_written: Vec<u8>,
     bridge: Option<crate::host::Bridge>,
     viewport_lock: crate::viewport_lock::ViewportLock,
-    touch_filter: crate::tablet::RightPanelTouchFilter,
     show_perf: bool,
 }
 
@@ -681,6 +738,17 @@ impl WebApp {
         if app.ui.settings.preview_limit == 0 {
             app.ui.settings.preview_limit = crate::tablet::recommended_preview_limit(is_ios, is_android, opts.hd);
         }
+        // On first launch on iPad/Android, disable whole-library background preview & eye-crop churn
+        // while keeping 1-photo-ahead prefetch for instant stepping without heating A12Z or blowing 6 GB RAM.
+        if ui_written.is_empty() && (is_ios || is_android) {
+            app.ui.settings.background_prep.culling.previews = false;
+            app.ui.settings.background_prep.culling.ahead = 1;
+            app.ui.settings.background_prep.culling.eye_ahead = 0;
+            app.ui.settings.background_prep.library.previews = false;
+            app.ui.settings.background_prep.library.ahead = 1;
+            app.ui.settings.background_prep.library.eye_ahead = 0;
+            app.ui.settings.background_prep.develop.ahead = 1;
+        }
         app.library_problem = problem;
         let n = opts.workers.unwrap_or_else(|| {
             let cores = window().map_or(1, |w| w.navigator().hardware_concurrency() as usize);
@@ -710,6 +778,11 @@ impl WebApp {
                 log::warn!("lightcraft: the page framing LightCraft could not be told the app is ready");
             }
         }
+        let flushing = Rc::new(Cell::new(false));
+        let flush_failed_at = Rc::new(Cell::new(0.0));
+        if let Some(b) = backend.clone() {
+            install_background_flush(files.clone(), b, lib_dir.clone(), flushing.clone(), flush_failed_at.clone(), frozen.clone());
+        }
         let origin = lightcraft_ui_egui::monotonic_ms();
         Ok(WebApp {
             app,
@@ -717,8 +790,8 @@ impl WebApp {
             files,
             backend,
             workers,
-            flushing: Rc::new(Cell::new(false)),
-            flush_failed_at: Rc::new(Cell::new(0.0)),
+            flushing,
+            flush_failed_at,
             frozen,
             lib_dir,
             bench: opts.bench.then(|| Bench::new(origin)),
@@ -728,7 +801,6 @@ impl WebApp {
             ui_written,
             bridge,
             viewport_lock: crate::viewport_lock::ViewportLock::from_query(&opts.query),
-            touch_filter: crate::tablet::RightPanelTouchFilter::default(),
             show_perf: opts.perf,
         })
     }
@@ -930,15 +1002,16 @@ impl WebApp {
         let p = self.app.perf;
         let (alive, ready, remote, _inline) = self.workers.as_ref().map_or((0, 0, 0, 0), Workers::stats);
         let (_n, orig_bytes) = self.originals.usage();
+        let dpr = window().map_or(1.0, |w| w.device_pixel_ratio());
         let text = format!(
-            "{:.0} fps · {:.1} ms (ui {:.1}) · workers {ready}/{alive} ({remote}) · RAM {:.0} MB",
+            "{:.0} fps · {:.1}ms (ui {:.1}) · w {ready}/{alive} ({remote}) · {:.0}MB · {dpr:.2}x",
             p.fps,
             p.host_frame_ms.unwrap_or(p.update_ms),
             p.frame_ms,
             orig_bytes as f64 / (1024.0 * 1024.0),
         );
         egui::Area::new(egui::Id::unique("lightcraft_perf_hud"))
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(8.0, 36.0))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 28.0))
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
@@ -947,7 +1020,12 @@ impl WebApp {
                     .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(130, 230, 165)));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).monospace().size(11.0).color(egui::Color32::from_rgb(130, 230, 165)),
+                            )
+                            .extend(),
+                        );
                     });
             });
     }
@@ -964,6 +1042,45 @@ impl WebApp {
                 Ok(v) => resolve.call1(&JsValue::NULL, &v.to_string().into()),
                 Err(e) => reject.call1(&JsValue::NULL, &e.into()),
             };
+        }
+    }
+}
+
+/// Immediately flush dirty library files when iPadOS Safari backgrounds or hides the tab, before
+/// JetSam can freeze or terminate the page.
+fn install_background_flush(
+    files: Files,
+    backend: Backend,
+    dir: String,
+    flushing: Rc<Cell<bool>>,
+    failed_at: Rc<Cell<f64>>,
+    frozen: Rc<Cell<bool>>,
+) {
+    let trigger = Rc::new(move || {
+        if frozen.get() || flushing.get() || !files.is_dirty() {
+            return;
+        }
+        flushing.set(true);
+        wasm_bindgen_futures::spawn_local(flush(files.clone(), backend.clone(), dir.clone(), flushing.clone(), failed_at.clone()));
+    });
+    if let Some(doc) = window().and_then(|w| w.document()) {
+        let trigger_vis = trigger.clone();
+        let doc_check = doc.clone();
+        let on_vis = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if doc_check.hidden() {
+                trigger_vis();
+            }
+        });
+        if doc.add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref()).is_ok() {
+            on_vis.forget();
+        }
+    }
+    if let Some(w) = window() {
+        let on_hide = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            trigger();
+        });
+        if w.add_event_listener_with_callback("pagehide", on_hide.as_ref().unchecked_ref()).is_ok() {
+            on_hide.forget();
         }
     }
 }
@@ -1001,11 +1118,6 @@ impl eframe::App for WebApp {
                 _ => true,
             });
         }
-        let right_left = (self.app.ui.right != lightcraft_ui_egui::state::RightPanel::None)
-            .then(|| raw.screen_rect.map(|r| r.right() - self.app.ui.right_width.max(260.0) - 44.0))
-            .flatten();
-        let slider_active = self.app.session.interaction.is_some() || self.app.ui.dragging_control.is_some();
-        crate::tablet::filter_right_panel_touches(&mut self.touch_filter, raw, right_left, slider_active);
         self.app.raw_input_hook(ctx, raw);
     }
 

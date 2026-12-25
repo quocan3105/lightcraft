@@ -5,10 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="LightCraft">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#1c1c1c">
   <title>LightCraft</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/png" href="../icons/lightcraft-256.png">
+  <link rel="apple-touch-icon" href="../icons/lightcraft-256.png">
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="modulepreload" href="./lightcraft_web.js">
+  <link rel="preload" as="fetch" href="./lightcraft_web_bg.wasm" crossorigin>
+  <script>
+    (function () {
+      var nativeDpr = window.devicePixelRatio || 1;
+      window.__craftNativeDpr = nativeDpr;
+      var raw = parseFloat(new URLSearchParams(location.search).get("dpr") || "");
+      if (Number.isFinite(raw) && raw >= 0.75 && raw <= 2.5) {
+        var clamped = Math.min(raw, nativeDpr);
+        try {
+          Object.defineProperty(window, "devicePixelRatio", { get: function () { return clamped; }, configurable: true });
+        } catch (_) {}
+      }
+    })();
+  </script>
   <meta name="description" content="LightCraft: open-source photo library and raw developer, running in your browser (WASM).">
   <style>
     :root { color-scheme: dark; }

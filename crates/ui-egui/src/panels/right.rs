@@ -29,6 +29,176 @@ pub(crate) use info::mixed_meta;
 pub(crate) use keywords::forget_stale_enter_keywords;
 use keywords::keywords;
 
+/// Scroll source that disables egui's built-in `DragScroll::OnTouch` background drag widget
+/// (`id.with("area")`, `Sense::DRAG`). On touchscreens, that raw egui drag-only widget covers the
+/// whole scroll area and causes `craft::ui`'s press arbiter (`drag_elsewhere`) to strip
+/// `Sense::DRAG` from every slider, dial, and scrub inside the panel, leaving only clicks.
+pub(crate) const TOUCH_SAFE_SCROLL: egui::scroll_area::ScrollSource = egui::scroll_area::ScrollSource {
+    scroll_bar: true,
+    drag: egui::scroll_area::DragScroll::Never,
+    mouse_wheel: true,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TouchScrollMode {
+    #[default]
+    Idle,
+    Pending,
+    Control,
+    Scrolling,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TouchScrollState {
+    panel: Option<RightPanel>,
+    touch_id: Option<egui::TouchId>,
+    origin: egui::Pos2,
+    last_y: f32,
+    last_t: f64,
+    mode: TouchScrollMode,
+    velocity_y: f32,
+    last_frame_t: f64,
+    last_frame_nr: u64,
+}
+
+/// Whether `pos` lies inside a 2D draggable control (Tone Curve or Color Grading wheel) whose
+/// vertical drag edits the photo rather than scrolling the panel.
+fn on_2d_control(app: &LightcraftApp, pos: egui::Pos2) -> bool {
+    app.widgets
+        .iter()
+        .any(|(id, rect)| (id == "curve" || id.starts_with("wheel:")) && rect.expand(6.0).contains(pos))
+}
+
+/// Smart directional vertical touch scroll + inertial fling for panels/dialogs using
+/// [`TOUCH_SAFE_SCROLL`]. Horizontal drags lock immediately to `Control` (zero scroll interference
+/// with sliders); vertical drags lock to `Scrolling` and cleanly cancel any accidental slider press.
+pub(crate) fn step_touch_scroll(
+    ctx: &egui::Context,
+    key: egui::Id,
+    panel: Option<RightPanel>,
+    scroll_rect: Rect,
+    control_busy: bool,
+    on_2d: impl Fn(egui::Pos2) -> bool,
+) -> (f32, bool) {
+    let frame_nr = ctx.cumulative_frame_nr();
+    // Read all egui input BEFORE touching `ctx.data_mut` (nested locks deadlock non-reentrant RwLock).
+    let (touches, now, dt, multi_touch) = ctx.input(|i| {
+        let touches: Vec<(egui::TouchId, egui::TouchPhase, egui::Pos2)> = i
+            .events
+            .iter()
+            .filter_map(|e| match *e {
+                egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                _ => None,
+            })
+            .collect();
+        (touches, i.time, i.stable_dt.clamp(1.0 / 240.0, 0.05), i.multi_touch().is_some())
+    });
+
+    let mut state = ctx.data(|d| d.get_temp::<TouchScrollState>(key)).unwrap_or_default();
+    if state.last_frame_nr == frame_nr {
+        return (0.0, false);
+    }
+    state.last_frame_nr = frame_nr;
+
+    if state.panel != panel {
+        state.panel = panel;
+        state.touch_id = None;
+        state.mode = TouchScrollMode::Idle;
+        state.velocity_y = 0.0;
+    }
+
+    let mut scroll_dy = 0.0_f32;
+    let mut cancel_control = false;
+
+    if multi_touch {
+        state.touch_id = None;
+        state.mode = TouchScrollMode::Idle;
+        state.velocity_y = 0.0;
+    } else {
+        for (id, phase, pos) in touches {
+            match phase {
+                egui::TouchPhase::Start => {
+                    if state.touch_id.is_none() && scroll_rect.contains(pos) {
+                        state.touch_id = Some(id);
+                        state.origin = pos;
+                        state.last_y = pos.y;
+                        state.last_t = now;
+                        state.velocity_y = 0.0;
+                        state.mode = if control_busy || on_2d(pos) {
+                            TouchScrollMode::Control
+                        } else {
+                            TouchScrollMode::Pending
+                        };
+                    }
+                }
+                egui::TouchPhase::Move if state.touch_id == Some(id) => {
+                    let dx = (pos.x - state.origin.x).abs();
+                    let dy = (pos.y - state.origin.y).abs();
+                    match state.mode {
+                        TouchScrollMode::Pending => {
+                            if dx >= 4.0 && dx >= dy * 0.85 {
+                                state.mode = TouchScrollMode::Control;
+                            } else if dy >= 12.0 && dy > dx * 1.4 {
+                                state.mode = TouchScrollMode::Scrolling;
+                                cancel_control = true;
+                                let step_dy = pos.y - state.origin.y;
+                                scroll_dy += step_dy;
+                                let step_dt = (now - state.last_t).max(0.004) as f32;
+                                state.velocity_y = (step_dy / step_dt).clamp(-4000.0, 4000.0);
+                                state.last_y = pos.y;
+                                state.last_t = now;
+                            }
+                        }
+                        TouchScrollMode::Scrolling => {
+                            let step_dy = pos.y - state.last_y;
+                            scroll_dy += step_dy;
+                            let step_dt = (now - state.last_t).max(0.004) as f32;
+                            let inst_v = (step_dy / step_dt).clamp(-4500.0, 4500.0);
+                            state.velocity_y = state.velocity_y * 0.55 + inst_v * 0.45;
+                            state.last_y = pos.y;
+                            state.last_t = now;
+                        }
+                        TouchScrollMode::Control | TouchScrollMode::Idle => {}
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel if state.touch_id == Some(id) => {
+                    let was_scrolling = state.mode == TouchScrollMode::Scrolling;
+                    if !was_scrolling || phase == egui::TouchPhase::Cancel || (now - state.last_t) > 0.12 {
+                        state.velocity_y = 0.0;
+                    }
+                    state.touch_id = None;
+                    state.mode = TouchScrollMode::Idle;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if state.touch_id.is_none() && state.velocity_y.abs() > 12.0 {
+        let step_dt = if state.last_frame_t > 0.0 {
+            ((now - state.last_frame_t) as f32).clamp(1.0 / 240.0, 0.05)
+        } else {
+            dt
+        };
+        scroll_dy += state.velocity_y * step_dt;
+        state.velocity_y *= (-step_dt * 7.5).exp();
+        if state.velocity_y.abs() <= 12.0 {
+            state.velocity_y = 0.0;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+    state.last_frame_t = now;
+    ctx.data_mut(|d| d.insert_temp(key, state));
+
+    if cancel_control {
+        craft::ui::runtime::drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
+        craft::ui::runtime::edit::cancel_all(ctx, craft::behavior::CancelReason::HostChanged);
+        ctx.stop_dragging();
+    }
+    (scroll_dy, cancel_control)
+}
+
 /// The right column's scroll area for `panel`: one per panel, the same with or without a selected photo (the
 /// Keywords panel shows its list either way).
 fn scroll_salt(panel: RightPanel) -> (&'static str, RightPanel) {
@@ -53,7 +223,23 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             if app.ui.right == RightPanel::Keywords {
                 // (without a selection there is no Add keyword box for Add Keywords to put the cursor in)
                 app.ui.focus_keywords = None;
-                egui::ScrollArea::vertical().id_salt(scroll_salt(RightPanel::Keywords)).auto_shrink([false, false]).show(ui, |ui| {
+                let touch_mode = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+                let scroll_rect = ui.available_rect_before_wrap();
+                let real_pass = !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()));
+                let touch_dy = if touch_mode && real_pass {
+                    step_touch_scroll(ui.ctx(), egui::Id::unique("lc-right-touch-scroll"), Some(RightPanel::Keywords), scroll_rect, false, |_| false)
+                        .0
+                } else {
+                    0.0
+                };
+                let mut kw_area = egui::ScrollArea::vertical().id_salt(scroll_salt(RightPanel::Keywords)).auto_shrink([false, false]);
+                if touch_mode {
+                    kw_area = kw_area.scroll_source(TOUCH_SAFE_SCROLL);
+                }
+                kw_area.show(ui, |ui| {
+                    if touch_dy != 0.0 {
+                        ui.scroll_with_delta_animation(vec2(0.0, touch_dy), egui::style::ScrollAnimation::none());
+                    }
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if fold_header(app, ui, "keywording", "Keywords") {
                         padded(ui, |ui| {
@@ -98,7 +284,32 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             super::scopes::show(app, ui, id);
         }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
+        let touch_mode = cfg!(target_os = "android") || ui.ctx().input(|i| i.has_touch_screen());
+        let scroll_rect = ui.available_rect_before_wrap();
+        let real_pass = !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()));
+        let touch_dy = if touch_mode && real_pass {
+            let busy = app.session.interaction.is_some() || app.ui.dragging_control.is_some();
+            let (dy, cancel_develop) = step_touch_scroll(
+                ui.ctx(),
+                egui::Id::unique("lc-right-touch-scroll"),
+                Some(app.ui.right),
+                scroll_rect,
+                busy,
+                |pos| on_2d_control(app, pos),
+            );
+            if cancel_develop && (app.ui.dragging_control.is_some() || app.session.interaction.is_some()) {
+                let _ = app.run("develop.cancelInteraction", json!({}));
+                app.ui.dragging_control = None;
+                app.ui.dragging_interaction = None;
+            }
+            dy
+        } else {
+            0.0
+        };
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
+        if touch_mode {
+            area = area.scroll_source(TOUCH_SAFE_SCROLL);
+        }
         if let Some(offset) = held {
             area = area.vertical_scroll_offset(offset);
         }
@@ -109,7 +320,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // (only a real pass says where it started: a sizing or measuring run in the next pass would write the offset
         // the last pass ended at, which egui has already pulled back as the content shrank, and the hold would count that
         // change twice)
-        if !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+        if real_pass {
             ui.data_mut(|d| match start {
                 Some(o) => {
                     d.insert_temp(egui::Id::unique(OFFSET), o);
@@ -118,6 +329,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             });
         }
         let scrolled = area.show(ui, |ui| {
+            if touch_dy != 0.0 {
+                ui.scroll_with_delta_animation(vec2(0.0, touch_dy), egui::style::ScrollAnimation::none());
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
             match app.ui.right {
                 RightPanel::Edit => super::edit::show(app, ui, id),
@@ -139,7 +353,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.data_mut(|d| d.insert_temp(egui::Id::unique(AREA), scrolled.id));
         // (the offset this real pass ended at: the next pass holds from it, not from the state a sizing or
         // measuring run in between may already have pulled back as the content shrank)
-        if !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+        if real_pass {
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(ENDED), scrolled.state.clamped_offset().y));
         }
     });

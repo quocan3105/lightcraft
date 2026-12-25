@@ -86,7 +86,7 @@ impl ViewportLock {
         let text_col = egui::Color32::from_rgb(235, 240, 248);
 
         egui::Area::new(egui::Id::unique("lightcraft_viewport_lock_bar"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -34.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -96,14 +96,14 @@ impl ViewportLock {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let zoom_label = if self.blocks_zoom() { "🔒 Zoom" } else { "Zoom" };
+                            let zoom_label = if self.blocks_zoom() { "● Zoom" } else { "Zoom" };
                             let zoom_btn = egui::Button::new(egui::RichText::new(zoom_label).size(11.5).color(text_col))
                                 .fill(if self.blocks_zoom() { active_fill } else { idle_fill });
                             if ui.add(zoom_btn).clicked() {
                                 self.toggle_zoom(current_zoom);
                             }
 
-                            let view_label = if self.lock_view { "🔒 Khung" } else { "Khung" };
+                            let view_label = if self.lock_view { "● Khung" } else { "Khung" };
                             let view_btn = egui::Button::new(egui::RichText::new(view_label).size(11.5).color(text_col))
                                 .fill(if self.lock_view { active_fill } else { idle_fill });
                             if ui.add(view_btn).clicked() {

@@ -108,6 +108,9 @@ jobs:
           set -euo pipefail
           bash packaging/web/package.sh
           zip_file=$(ls dist/release/lightcraft-web-*.zip | head -n1)
+          # Strip redundant .gz/.br files: GitHub Pages serves dynamic gzip/Brotli and ignores precompressed siblings,
+          # cutting release & Pages bundle size from ~100 MB to ~40 MB.
+          zip -qd "$zip_file" '*.gz' '*.br' || true
           cp "$zip_file" dist/release/lightcraft-web-ipad.zip
           echo "version_name=$(basename "$zip_file" .zip)" >> "$GITHUB_OUTPUT"
           ls -lh dist/release/lightcraft-web-ipad.zip
